@@ -361,8 +361,10 @@ class Database:
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(claude_jobs)")}
         for col, ddl in (("action", "TEXT"), ("target", "TEXT"), ("fork_session", "INTEGER NOT NULL DEFAULT 0"),
                          ("acked", "REAL"), ("acked_by", "TEXT"), ("deliver", "INTEGER"), ("deliver_name", "TEXT"),
-                         ("respawn_key", "TEXT")):
+                         ("respawn_key", "TEXT"), ("remote", "INTEGER")):
             if col not in cols:   # action: restart/stop a tracked session; fork_session: prompt a copy of a live session;
+                                  # remote: start the prompt as a background session with Remote Control on (operator's
+                                  # choice per prompt, off by default; the host must allow it);
                                   # acked: a failed prompt dismissed from Alerts; deliver: send the prompt into the live
                                   # session named deliver_name itself (a relay on its host), forking only if that fails;
                                   # respawn_key: an offline background session to respawn first (headless resume if that fails)
@@ -784,7 +786,7 @@ class Database:
     def job_create(self, host_id: int, prompt: str, cwd: str | None, mode: str, model: str | None,
                    resume_session: str | None, created_by: str | None, action: str | None = None,
                    target: dict | None = None, title: str | None = None, fork_session: bool = False,
-                   deliver_name: str | None = None, respawn_key: str | None = None) -> dict:
+                   deliver_name: str | None = None, respawn_key: str | None = None, remote: bool = False) -> dict:
         """deliver_name: a check alert for a live session - the agent relays the prompt into the session with that
         name (exact-session delivery); fork_session/resume_session stay set as its fallback. respawn_key: the session
         is an offline background agent - the agent respawns it first; its fallback is a headless resume (no fork)."""
@@ -793,10 +795,11 @@ class Database:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO claude_jobs(host_id, status, prompt, cwd, mode, model, resume_session, created, created_by, title, action, target,"
-                " fork_session, deliver, deliver_name, respawn_key) VALUES (?,'queued',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " fork_session, deliver, deliver_name, respawn_key, remote) VALUES (?,'queued',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (host_id, prompt, cwd, mode, model, resume_session, now, created_by, title, action,
                  json.dumps(target) if target is not None else None, 1 if fork_session else 0,
-                 1 if deliver_name else None, deliver_name or None, (respawn_key or None) if deliver_name else None),
+                 1 if deliver_name else None, deliver_name or None, (respawn_key or None) if deliver_name else None,
+                 1 if remote else None),
             )
             return _row(self._conn.execute("SELECT * FROM claude_jobs WHERE id=?", (cur.lastrowid,)).fetchone())
 
@@ -818,8 +821,10 @@ class Database:
             queued = []
             for r in self._conn.execute(
                     "SELECT id, prompt, cwd, mode, model, resume_session, action, target, fork_session, deliver, deliver_name,"
-                    " respawn_key FROM claude_jobs WHERE host_id=? AND status='queued' ORDER BY id", (host_id,)).fetchall():
+                    " respawn_key, remote FROM claude_jobs WHERE host_id=? AND status='queued' ORDER BY id", (host_id,)).fetchall():
                 j = dict(r)
+                if not j["remote"]:
+                    del j["remote"]   # an ordinary prompt looks exactly as it did for older agents
                 if j["action"] and not actions_ok:
                     continue
                 if not j["fork_session"]:

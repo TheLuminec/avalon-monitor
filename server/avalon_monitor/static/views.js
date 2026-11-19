@@ -1,6 +1,6 @@
 // Tasks, Agents (Claude Code sessions + prompt console) and Alerts views.
 import { $, h, esc, fmt, ICON, state, api, post, toast, on, navigate, commitWarnPct, backupHealth,
-         canChange, roTip, guard, modeAllowed, actionsAllowed } from "./core.js?v=1.17.3";
+         canChange, roTip, guard, modeAllowed, actionsAllowed, remoteBlocked } from "./core.js?v=1.18.0";
 
 // =================================================================== tasks
 export async function loadTasks(force = false) {
@@ -392,10 +392,20 @@ async function renderConsole() {
     ...resumable.map((s) => h("option", { value: s.session_id }, s.label)));
   if (v.resumeSession) { resume.value = v.resumeSession; const s = sessions.find((x) => x.session_id === v.resumeSession) || tracked.find((x) => x.session_id === v.resumeSession); if (s?.cwd) cwd.value = s.cwd; }
   const model = h("input", { placeholder: "model (optional)", style: "width:150px", spellcheck: "false" });
+  // Remote Control: start the prompt as a background session reachable from the Claude app (off unless ticked each
+  // time). The host decides whether it may: its agent must know how (1.12) and its agent.conf must allow it.
+  const remoteWhy = remoteBlocked(c);
+  const remote = h("input", { type: "checkbox", disabled: remoteWhy ? "" : null });
+  const remoteLabel = h("label", { class: "remote-toggle" + (remoteWhy ? " off" : ""),
+    title: remoteWhy || "Start as a background session with Remote Control on: it shows up in the Claude app and `claude agents`, and keeps running on its own. Its conversation is not shown on this page." },
+    remote, " Remote Control");
+  const syncRemote = () => { if (resume.value) remote.checked = false; remote.disabled = !!remoteWhy || !!resume.value; };
+  resume.addEventListener("change", syncRemote); syncRemote();
   const sendBtn = h("button", { class: "btn primary", html: ICON.send + " Send" });
   const send = async () => {
     const prompt = ta.value.trim(); if (!prompt) return;
     const body = { host: host.name, prompt, cwd: cwd.value.trim() || null, mode: mode.value, model: model.value.trim() || null, resume_session: resume.value || null };
+    if (remote.checked && !remote.disabled) body.remote = true;
     if (mode.value === "full") {
       if (!confirm(`Run with FULL ACCESS on ${host.display_name}?\n\nThe session can edit files and run any command without asking. This is logged.`)) return;
       body.confirm_full = true;
@@ -404,6 +414,7 @@ async function renderConsole() {
     try {
       const r = await post("/api/v1/claude/jobs", body);
       state.jobs.set(r.job.id, r.job); ta.value = ""; v.job = r.job.id; v.resumeSession = null;
+      remote.checked = false;   // off again for the next prompt: Remote Control is asked for each time
       toast(`Queued for ${host.display_name} — the agent picks it up on its next report`);
       renderJobs(); await renderTranscript();
     } catch (e) { toast("Could not queue: " + e.message, true); }
@@ -468,7 +479,7 @@ async function renderConsole() {
     h("div", { style: "display:flex;align-items:center;gap:8px" }, h("b", {}, host.display_name), h("span", { class: "muted", style: "font-size:12px" }, c ? `claude ${c.version || "?"} · runs as ${c.user || "?"}` : ""),
       policy && policy.jobs !== false ? h("span", { class: "chip", title: capTip }, `up to ${MODE_LABEL[policy.max_mode] || policy.max_mode}`) : null, h("span", { class: "spacer" }), avail),
     ta, dl,
-    h("div", { class: "opts" }, mode, resume, cwd, model, sendBtn),
+    h("div", { class: "opts" }, mode, resume, cwd, model, remoteLabel, sendBtn),
   ));
 
   // ---- other sessions Claude Code knows about (never subagents) - track the ones worth keeping

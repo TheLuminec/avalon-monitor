@@ -371,6 +371,9 @@ details.transcripts[open] > summary { margin-bottom: 10px; }
 .prompt-box .opts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
 .prompt-box .opts select, .prompt-box .opts input { font: inherit; font-size: 12.5px; color: var(--ink); background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 6px 9px; }
 .prompt-box .opts input.cwd { flex: 1; min-width: 180px; font-family: var(--mono); font-size: 12px; }
+.prompt-box .opts .remote-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; cursor: pointer; }
+.prompt-box .opts .remote-toggle input { padding: 0; margin: 0; }
+.prompt-box .opts .remote-toggle.off { opacity: .55; cursor: not-allowed; }
 .mode-full { color: var(--s-crit); }
 .job-list { display: flex; flex-direction: column; gap: 6px; }
 .job { padding: 9px 12px; display: grid; grid-template-columns: 10px 1fr auto; gap: 10px; align-items: center; cursor: pointer; font-size: 13px; }

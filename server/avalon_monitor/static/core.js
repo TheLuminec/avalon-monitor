@@ -60,6 +60,15 @@ export function modeAllowed(mode, policy) {
   return (MODE_RANK[mode] ?? 99) <= (MODE_RANK[policy.max_mode] ?? 0);   // the agent treats an unknown cap as plan
 }
 export const actionsAllowed = (policy) => !!policy && policy.actions !== false && policy.jobs !== false;
+// Why a host can't take a prompt as a Remote Control session ("" = it can): its agent must understand the job
+// (feature remote_session, agent 1.12) and the host's own agent.conf must allow it (policy.remote). `claude` is
+// sample.claude as the agent reported it.
+export function remoteBlocked(claude) {
+  if (!claude) return "This host's agent has not reported Claude support yet";
+  if (!(claude.features || []).includes("remote_session")) return "This host's agent can't start Remote Control sessions (needs agent 1.12)";
+  if (!claude.policy || claude.policy.remote !== true) return "Off on this host: set AVM_ALLOW_REMOTE_JOBS=true in its agent.conf to allow Remote Control sessions from the dashboard";
+  return "";
+}
 
 export const fmt = {
   pct: (v, d = 0) => (v == null ? "—" : v.toFixed(d) + "%"),

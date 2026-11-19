@@ -210,6 +210,7 @@ class JobCreate(BaseModel):
     model: Optional[str] = Field(default=None, max_length=60)
     resume_session: Optional[str] = Field(default=None, max_length=80)
     confirm_full: bool = False
+    remote: bool = False                 # start as a background session with Remote Control on (off unless asked)
 
 
 class JobStart(BaseModel):
@@ -253,6 +254,18 @@ def host_policy_refusal(h: HostRow, mode: Optional[str] = None, action: Optional
     return None
 
 
+def remote_refusal(h: HostRow) -> Optional[str]:
+    """Why this host can't take a Remote Control prompt, else None: its agent must understand the job (older ones would
+    run it headless without saying so) and its own agent.conf must allow it - the hub can't turn that on."""
+    claude = ((h.last_sample or {}).get("claude") or {})
+    if "remote_session" not in (claude.get("features") or []):
+        return f"{h.name}'s agent can't start Remote Control sessions (needs agent 1.12)"
+    if not (claude.get("policy") or {}).get("remote"):
+        return (f"{h.name} doesn't allow Remote Control sessions from the dashboard "
+                "(AVM_ALLOW_REMOTE_JOBS in its agent.conf; the hub can't turn it on)")
+    return None
+
+
 @router.post("/claude/jobs")
 async def job_create(body: JobCreate, request: Request, ident: Identity = Depends(require_operator)):
     require_same_origin(request)
@@ -270,8 +283,16 @@ async def job_create(body: JobCreate, request: Request, ident: Identity = Depend
     why = host_policy_refusal(h, mode=body.mode)
     if why:
         raise HTTPException(409, why)
-    j = await run_in_threadpool(db.job_create, h.id, body.prompt, body.cwd, body.mode, body.model, body.resume_session, ident.subject)
-    log.info("%s queued claude job #%d on %s (mode=%s)", ident.subject, j["id"], h.name, body.mode)
+    if body.remote:
+        if body.resume_session:
+            raise HTTPException(422, "a Remote Control prompt starts a new session; it can't continue an existing one")
+        why = remote_refusal(h)
+        if why:
+            raise HTTPException(409, why)
+    j = await run_in_threadpool(lambda: db.job_create(h.id, body.prompt, body.cwd, body.mode, body.model, body.resume_session,
+                                                      ident.subject, remote=body.remote))
+    log.info("%s queued claude job #%d on %s (mode=%s%s)", ident.subject, j["id"], h.name, body.mode,
+             ", remote control" if body.remote else "")
     await hub.broadcast({"type": "claude_job", "job": job_public(j)})
     return {"ok": True, "job": job_public(j)}
 

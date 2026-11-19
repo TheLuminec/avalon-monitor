@@ -67,6 +67,10 @@ AVM_AUTO_UPDATE=true
 #AVM_MAX_JOB_MODE=plan
 # Allow restart/stop of tracked Claude sessions from the dashboard.
 #AVM_ALLOW_ACTIONS=true
+# Allow a dashboard prompt to start as a background session with Remote Control on (the operator ticks it per prompt).
+# Such a session is reachable from the Claude app / claude.ai under the account logged in here, and its conversation
+# is relayed there. Off by default; the hub cannot turn it on. Not available on Windows.
+#AVM_ALLOW_REMOTE_JOBS=false
 # Run prompts / actions when this agent runs as root or SYSTEM (refused by default: they would run unconfined).
 #AVM_ALLOW_ROOT_JOBS=false
 # What a prompt's transcript sends to the hub: full | summary (final answer + tool names only) | off (status only).

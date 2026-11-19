@@ -41,6 +41,8 @@ Local policy - only this file sets these; the hub can never override them:
     AVM_MAX_JOB_MODE    plan    highest permission mode a dashboard prompt may run with here:
                                 plan | acceptEdits | auto | full (full = --dangerously-skip-permissions)
     AVM_ALLOW_ACTIONS   true    allow restart/stop of tracked Claude sessions from the dashboard
+    AVM_ALLOW_REMOTE_JOBS false allow a dashboard prompt to start as a background session with Remote Control on
+                                (reachable from claude.ai / the Claude app) instead of a headless run
     AVM_ALLOW_ROOT_JOBS false   run Claude prompts/actions when this agent runs as root/SYSTEM (refused otherwise)
     AVM_JOB_TRANSCRIPT  full    what a prompt's transcript sends to the hub: full | summary (final answer and tool
                                 names only - no tool inputs/results or intermediate text) | off (status only)
@@ -95,7 +97,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("psutil is required: pip install psutil\n")
     sys.exit(2)
 
-AGENT_VERSION = "1.11.1"
+AGENT_VERSION = "1.12.0"
 IS_WINDOWS = sys.platform.startswith("win")
 IS_LINUX = sys.platform.startswith("linux")
 IS_MAC = sys.platform == "darwin"
@@ -131,6 +133,7 @@ DEFAULTS = {
     "AVM_LOG_LEVEL": "info",
     "AVM_MAX_JOB_MODE": "plan",
     "AVM_ALLOW_ACTIONS": "true",
+    "AVM_ALLOW_REMOTE_JOBS": "false",
     "AVM_ALLOW_ROOT_JOBS": "false",
     "AVM_JOB_TRANSCRIPT": "full",
     "AVM_SESSION_SNIPPETS": "auto",
@@ -1011,7 +1014,11 @@ class ClaudeRunner:
     # agent_actions: the hub may queue restart/stop jobs here (older agents would run them as prompts); fork_session: may
     # run a prompt on a copy of a live session; deliver_session: may relay a check alert into a live session itself;
     # respawn_deliver: may respawn an offline background session (respawn_key) and then relay the alert into it
-    FEATURES = ["agent_actions", "fork_session", "deliver_session", "respawn_deliver"]
+    # remote_session: understands a prompt job with remote=1 (start it as a background session with Remote Control on);
+    # whether this host accepts one is policy()["remote"] (AVM_ALLOW_REMOTE_JOBS, off by default)
+    FEATURES = ["agent_actions", "fork_session", "deliver_session", "respawn_deliver", "remote_session"]
+    REMOTE_START_SEC = 60     # `claude --bg` returns once the session is registered
+    REMOTE_LINK_SEC = 25      # then its Remote Control link (bridgeSessionId in its job state) appears within seconds
     # respawn delivery: the whole respawn -> running -> not busy wait shares one budget; then a short settle for the new
     # process's Remote Control / messaging link, and a relay that can't see the name yet is retried a little later
     RESPAWN_READY_SEC = 120
@@ -1056,6 +1063,9 @@ class ClaudeRunner:
         snippets = self.cfg["AVM_SESSION_SNIPPETS"].strip().lower()
         return {"max_mode": cap if cap in self.MODE_RANK else "plan", "actions": _on(self.cfg["AVM_ALLOW_ACTIONS"]),
                 "jobs": not (_running_as_root() and not _on(self.cfg["AVM_ALLOW_ROOT_JOBS"])),
+                # a Remote Control session is reachable from outside this machine through the owner's Claude account, and
+                # its conversation is relayed there: this host's own choice, never the hub's
+                "remote": _on(self.cfg["AVM_ALLOW_REMOTE_JOBS"]) and not IS_WINDOWS,
                 "transcript": transcript,
                 # session snippets follow the transcript level unless set: a host that keeps transcripts in keeps these too
                 "snippets": _on(snippets) if snippets in ("on", "off", "true", "false", "1", "0", "yes", "no") else transcript == "full"}
@@ -1072,6 +1082,12 @@ class ClaudeRunner:
                     "an alert into it)")
         if job.get("deliver") and not p["actions"]:   # messaging a live session is an action on it (like restart-with-prompt)
             return "refused: AVM_ALLOW_ACTIONS is off in this host's agent.conf (needed to deliver an alert into a live session)"
+        if job.get("remote"):
+            if not p["remote"]:
+                return ("refused: AVM_ALLOW_REMOTE_JOBS is off in this host's agent.conf (a Remote Control session is "
+                        "reachable from outside this machine; the hub cannot turn it on)")
+            if job.get("resume_session"):
+                return "refused: a Remote Control job starts a new session; it cannot resume one"
         mode = job.get("mode") or "plan"
         if mode not in self.MODE_RANK:
             return "refused: unknown permission mode %r" % mode
@@ -1559,6 +1575,10 @@ class ClaudeRunner:
             self._post("/claude/jobs/%d/finish" % jid, {"status": "failed", "error": "cwd does not exist: %s" % cwd})
             self._done()
             return
+        if job.get("remote"):
+            self._run_remote(job, cwd)
+            self._done()
+            return
         args = [self.bin, "-p", "--output-format", "stream-json", "--verbose"]   # the prompt goes last, after "--"
         mode = job.get("mode") or "plan"
         if mode == "full":
@@ -1674,6 +1694,79 @@ class ClaudeRunner:
             "cost_usd": final.get("total_cost_usd"), "duration_ms": final.get("duration_ms"), "num_turns": final.get("num_turns"), "error": err})
         log.info("claude job #%d %s (rc=%s)", jid, status, rc)
         self._done()
+
+    # ---- remote jobs: a dashboard prompt started as a background session with Remote Control on
+    @staticmethod
+    def _remote_name(job: Dict[str, Any]) -> str:
+        """A session name the owner can find in `claude agents` and the Claude app: the prompt's first words."""
+        lines = (job.get("prompt") or "").strip().splitlines()
+        words = re.sub(r"[^A-Za-z0-9 _.,:'/()+-]", " ", lines[0] if lines else "")
+        words = " ".join(words.split())[:40].strip()
+        return "avm #%d%s" % (job["id"], (" " + words) if words else "")
+
+    def _remote_args(self, job: Dict[str, Any], name: str) -> List[str]:
+        mode = job.get("mode") or "plan"
+        args = [self.bin, "--bg", "--remote-control", name, "--name", name]
+        args += ["--dangerously-skip-permissions"] if mode == "full" else ["--permission-mode", mode]
+        if job.get("model"):
+            args += ["--model", job["model"]]
+        args += ["--append-system-prompt",
+                 "You were started from the Avalon Monitor dashboard on host %s as a background session with Remote Control "
+                 "on. When you launch anything long-running (training, builds, services), wrap it as "
+                 "`avm run \"<name>\" -- <command>` so it is tracked; `avm --help` for details." % socket.gethostname()]
+        return args + ["--", job["prompt"]]   # a prompt starting with "-" must never be parsed as a CLI option
+
+    def _remote_state(self, short: str) -> Dict[str, Any]:
+        """Claude Code's own record of a background session (~/.claude/jobs/<id>/state.json); {} when unreadable."""
+        try:
+            with open(os.path.join(self.home, ".claude", "jobs", short, "state.json"), encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _run_remote(self, job: Dict[str, Any], cwd: str) -> None:
+        """Start the prompt as `claude --bg --remote-control`: the session belongs to Claude Code's own supervisor, not
+        to this agent, so the job ends as soon as the session is up. Nothing of its conversation passes through here."""
+        jid = job["id"]
+        name = self._remote_name(job)
+        env = self._env()
+        env["AVM_CLAUDE_JOB"] = str(jid)
+        self._post("/claude/jobs/%d/start" % jid, {})
+        try:
+            r = subprocess.run(self._remote_args(job, name), cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                               text=True, encoding="utf-8", errors="replace", timeout=self.REMOTE_START_SEC)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self._post("/claude/jobs/%d/finish" % jid, {"status": "failed", "error": "cannot start a background session: %s" % e})
+            return
+        m = re.search(r"backgrounded\s*\S\s*([0-9a-f]{8})\b", r.stdout or "")
+        if r.returncode != 0 or not m:
+            tail = ((r.stderr or "") + (r.stdout or "")).strip()[-600:]
+            self._post("/claude/jobs/%d/finish" % jid, {"status": "failed", "error":
+                       "claude --bg --remote-control did not start a session (exit code %s)%s"
+                       % (r.returncode, ": " + tail if tail else "")})
+            return
+        short = m.group(1)
+        deadline = time.monotonic() + self.REMOTE_LINK_SEC
+        state = self._remote_state(short)
+        while not str(state.get("bridgeSessionId") or "").startswith("cse_") and time.monotonic() < deadline:
+            time.sleep(1.0)
+            state = self._remote_state(short)
+        sid = state.get("sessionId") if isinstance(state.get("sessionId"), str) else None
+        if sid:
+            self.job_sessions.add(sid)
+        bridge = str(state.get("bridgeSessionId") or "")
+        where = "`claude agents` on %s (id %s, `claude attach %s`)" % (socket.gethostname(), short, short)
+        if bridge.startswith("cse_"):
+            result = ("Started as background session \"%s\" with Remote Control on: https://claude.ai/code/session_%s\n"
+                      "It keeps running on its own; open it in the Claude app or from %s. Its conversation is not shown here."
+                      % (name, bridge[4:], where))
+        else:
+            result = ("Started as background session \"%s\", but its Remote Control link did not come up within %d s. "
+                      "It is running: open it from %s and type /remote-control there." % (name, self.REMOTE_LINK_SEC, where))
+        self._post("/claude/jobs/%d/finish" % jid, {"status": "done", "session_id": sid, "result": result})
+        log.info("claude job #%d started background session %s (remote control %s)", jid, short,
+                 "on" if bridge.startswith("cse_") else "not confirmed")
 
     @staticmethod
     def _relay_prompt(name: str, text: str) -> str:
