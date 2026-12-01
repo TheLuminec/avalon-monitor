@@ -433,22 +433,22 @@ def test_agent_signatures_go_in_place_before_the_code(world):
     assert (world.root / "agent/avalon_agent.py.sig2").read_text() == "new-sig2\n"
 
 
-@pytest.mark.parametrize("copy", ["1.9.0", "1.9.1", None])
+@pytest.mark.parametrize("copy", ["1.2.0", "1.2.1", None])
 def test_warns_when_the_backup_services_avm_is_stale(world, copy):
     """F-05: the root backup unit runs its own copy of avm (from install-restic-backup.sh) that no deploy refreshes. A
     deploy whose agent/avm.py has another AVM_VERSION warns - it never fails - and prints the command that refreshes
     it; a current copy, or none, says nothing."""
-    world.write("agent/avm.py", 'AVM_VERSION = "1.9.1"\n')
+    world.write("agent/avm.py", 'AVM_VERSION = "1.2.1"\n')   # the fake hub is 1.2.0: same MAJOR.MINOR
     world.commit("avm", push=True)
     backup = world.tmp / "backup-avm.py"
     if copy:
         backup.write_text(f'#!/usr/bin/python3\nAVM_VERSION = "{copy}"\n')
     r = world.deploy("main", env={"AVM_DEPLOY_BACKUP_AVM": str(backup)})
     assert r.returncode == 0, r.stderr
-    stale = copy == "1.9.0"
+    stale = copy == "1.2.0"
     assert ("runs its own copy of avm" in r.stderr) == stale, r.stderr
     if stale:
-        assert f"({backup}, v1.9.0), not this release's v1.9.1" in r.stderr
+        assert f"({backup}, v1.2.0), not this release's v1.2.1" in r.stderr
         assert f"sudo {world.repo}/deploy/backup/install-restic-backup.sh /etc/avalon-backup/config.json" in r.stderr
 
 
@@ -623,15 +623,15 @@ def test_rollback_says_agents_will_not_follow_a_downgrade(world):
     """I-14: since F-12, agents 1.10+ refuse a release older than what they run, so after --rollback the hosts stay on
     the newer agent (with a self-update error) unless their own agent.conf sets AVM_ALLOW_DOWNGRADE=1. --rollback says
     so when it put back an older agent."""
-    world.write("agent/avalon_agent.py", 'AGENT_VERSION = "1.10.1"\n')
-    world.commit("agent 1.10.1", push=True)
-    (world.root / "agent/avalon_agent.py").write_text('AGENT_VERSION = "1.10.0"\n')
+    world.write("agent/avalon_agent.py", 'AGENT_VERSION = "1.2.1"\n')
+    world.commit("agent 1.2.1", push=True)
+    (world.root / "agent/avalon_agent.py").write_text('AGENT_VERSION = "1.2.0"\n')
     os.utime(world.root / "agent/avalon_agent.py", (1_600_000_000, 1_600_000_000))   # an earlier deploy (see World)
     assert world.deploy("main").returncode == 0
-    assert world.agent() == 'AGENT_VERSION = "1.10.1"\n'
+    assert world.agent() == 'AGENT_VERSION = "1.2.1"\n'
     r = world.deploy("--rollback")
     assert r.returncode == 0, r.stderr
-    assert "back at 1.10.0" in r.stdout and "will NOT follow it down" in r.stdout and "AVM_ALLOW_DOWNGRADE=1" in r.stdout
+    assert "back at 1.2.0" in r.stdout and "will NOT follow it down" in r.stdout and "AVM_ALLOW_DOWNGRADE=1" in r.stdout
 
 
 def test_rollback_runs_the_smoke_test(world):
@@ -643,3 +643,109 @@ def test_rollback_runs_the_smoke_test(world):
     assert r.returncode != 0
     assert "smoke test" in r.stderr and "agent/ not restored" in r.stderr, r.stderr
     assert world.deployed() == "1.1.0" and world.agent() == NEW_AGENT
+
+
+# ------------------------------------------------------------------ release tags and versions in step (owner, 2026-12-01)
+def tag_commit(world, tag, where=None):
+    """The commit a tag points at, in the checkout or (where=world.origin) on the remote; '' when there is none."""
+    r = subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}"],
+                       cwd=where or world.repo, env=world.env, capture_output=True, text=True)
+    return r.stdout.strip()
+
+
+def test_a_deploy_tags_the_release_and_pushes_the_tag(world):
+    """Every deployed release is an annotated tag v<version> at the deployed commit, on origin too."""
+    head = world.git("rev-parse", "HEAD")
+    r = world.deploy("main")
+    assert r.returncode == 0, r.stderr
+    assert tag_commit(world, "v1.2.0") == head and tag_commit(world, "v1.2.0", world.origin) == head
+    assert world.git("cat-file", "-t", "v1.2.0") == "tag"                      # annotated, not lightweight
+    assert "hub 1.2.0" in world.git("tag", "-l", "-n5", "v1.2.0")
+    assert "tagged v1.2.0" in r.stdout
+
+
+def test_redeploying_the_tagged_commit_is_fine_and_keeps_the_tag(world):
+    head = world.git("rev-parse", "HEAD")
+    assert world.deploy("main").returncode == 0
+    before = world.git("rev-parse", "refs/tags/v1.2.0")
+    r = world.deploy("main")
+    assert r.returncode == 0, r.stderr
+    assert world.git("rev-parse", "refs/tags/v1.2.0") == before and tag_commit(world, "v1.2.0") == head
+
+
+def test_a_version_names_one_commit(world):
+    """A second commit with the version that is already tagged is refused before anything is touched; --force deploys
+    it and leaves the tag where it was."""
+    first = world.git("rev-parse", "HEAD")
+    assert world.deploy("main").returncode == 0
+    world.write("server/avalon_monitor/web.py", "NEW = 22  # another size: rsync skips same size + same mtime second\n")
+    second = world.commit("a fix without a version bump", push=True)
+    restarts = world.restarts()
+    r = world.deploy("main")
+    assert r.returncode != 0 and "already the release at" in r.stderr and "bump __version__" in r.stderr
+    assert world.restarts() == restarts and "NEW = 1" in (world.root / "server/avalon_monitor/web.py").read_text()
+    r = world.deploy("--force", "main")
+    assert r.returncode == 0, r.stderr
+    assert "NEW = 22" in (world.root / "server/avalon_monitor/web.py").read_text()
+    assert tag_commit(world, "v1.2.0") == first and "without a tag" in r.stderr
+    # the proper way: bump, and the new commit gets its own tag
+    third = world.commit("v1.2.10", version="1.2.10", push=True)
+    r = world.deploy("main")
+    assert r.returncode == 0, r.stderr
+    assert tag_commit(world, "v1.2.10") == third and tag_commit(world, "v1.2.0") == first and second != third
+
+
+def test_a_tag_that_cannot_be_pushed_is_only_a_warning(world):
+    world.git("remote", "set-url", "--push", "origin", str(world.tmp / "no-such-remote.git"))
+    head = world.git("rev-parse", "HEAD")
+    r = world.deploy("main")
+    assert r.returncode == 0, r.stderr
+    assert world.deployed() == "1.2.0"
+    assert tag_commit(world, "v1.2.0") == head and tag_commit(world, "v1.2.0", world.origin) == ""
+    assert "could not be pushed" in r.stderr and "push origin v1.2.0" in r.stderr
+
+
+def test_a_tag_made_elsewhere_is_seen_after_the_fetch(world):
+    """The tag check uses origin's tags too: a release tagged from another checkout blocks a different commit here."""
+    other = world.tmp / "other"
+    world.git("clone", "-q", str(world.origin), str(other), cwd=world.tmp)
+    world.git("tag", "-a", "v1.2.0", "-m", "tagged elsewhere", cwd=other)
+    world.git("push", "-q", "origin", "v1.2.0", cwd=other)
+    world.write("server/avalon_monitor/web.py", "NEW = 2\n")
+    world.commit("another commit, same version", push=True)
+    r = world.deploy("main")
+    assert r.returncode != 0 and "already the release at" in r.stderr
+
+
+def test_rollback_moves_no_tags(world):
+    assert world.deploy("main").returncode == 0
+    world.commit("v1.10.0", version="1.10.0", push=True)
+    r = world.deploy("main")
+    assert r.returncode == 0, r.stderr
+    tags = world.git("show-ref", "--tags")
+    assert "v1.2.0" in tags and "v1.10.0" in tags
+    r = world.deploy("--rollback")
+    assert r.returncode == 0, r.stderr
+    assert world.git("show-ref", "--tags") == tags
+
+
+@pytest.mark.parametrize("files,ok", [
+    ({"agent/avalon_agent.py": 'AGENT_VERSION = "1.2.4"\n', "agent/avm.py": 'AVM_VERSION = "1.2.0"\n'}, True),    # patch may differ
+    ({"agent/avalon_agent.py": 'AGENT_VERSION = "1.1.9"\n'}, False),                                              # agent behind
+    ({"agent/avalon_agent.py": 'AGENT_VERSION = "1.2.0"\n', "agent/avm.py": 'AVM_VERSION = "1.3.0"\n'}, False),   # avm ahead
+    ({"agent/avalon_agent.py": 'AGENT_VERSION = "2.2.0"\n'}, False),                                              # major differs
+])
+def test_hub_agent_and_avm_must_share_major_minor(world, files, ok):
+    """One release line: a tree whose agent or avm is on another MAJOR.MINOR than the hub is not deployed."""
+    for rel, text in files.items():
+        world.write(rel, text)
+    world.commit("versions", push=True)
+    restarts = world.restarts()
+    r = world.deploy("main")
+    if ok:
+        assert r.returncode == 0, r.stderr
+        assert "agent 1.2.4, avm 1.2.0" in world.git("tag", "-l", "-n5", "v1.2.0")
+    else:
+        assert r.returncode != 0 and "versions out of step" in r.stderr and "MAJOR.MINOR" in r.stderr
+        assert world.restarts() == restarts and tag_commit(world, "v1.2.0") == ""
+

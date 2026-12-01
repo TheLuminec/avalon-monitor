@@ -41,6 +41,20 @@ def test_agent_files_are_signed_by_a_release_key():
             assert any(a.ed25519_verify(k, msg, sig) for k in keys), f"{name} changed since it was signed ({ext}): " + SIGN
 
 
+def test_hub_agent_and_avm_share_major_minor():
+    """Owner's rule (2026-12-01): one release line. The hub, the agent and avm carry the same MAJOR.MINOR; only the patch
+    number may differ (a file that did not change in a patch release keeps its own). A minor bump therefore changes all
+    three, and the two agent files need a new signature. deploy-hub.sh refuses a tree that breaks this."""
+    import re
+    import avalon_monitor
+    import avm
+    versions = {"hub": avalon_monitor.__version__, "agent": a.AGENT_VERSION, "avm": avm.AVM_VERSION}
+    for name, v in versions.items():
+        assert re.fullmatch(r"\d+\.\d+\.\d+", v), f"{name} version {v!r} is not MAJOR.MINOR.PATCH"
+    minors = {name: v.rsplit(".", 1)[0] for name, v in versions.items()}
+    assert len(set(minors.values())) == 1, f"versions out of step: {versions} (docs/RELEASING.md#versions)"
+
+
 def test_hub_passes_signatures_to_agents(agent):
     """The hub forwards the .sig and .sig2 files in the update offer; agents verify them (tests/test_agent.py)."""
     reply = agent.post("/api/v1/ingest", json={"ts": 0, "interval": 5, "host": {"hostname": "x", "agent_version": "0"},

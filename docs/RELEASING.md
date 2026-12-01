@@ -1,19 +1,45 @@
 # Releasing and deploying
 
 A release goes: change + regression test → `tests/run.sh` → commit and push to `main` → sign that pushed commit's
-agent files → commit and push the `.sig` files → `deploy/deploy-hub.sh <ref>` on AVALON. The hub restarts on the new code and every agent updates itself from it on
-its next report.
+agent files → commit and push the `.sig` files → `deploy/deploy-hub.sh <ref>` on AVALON. The hub restarts on the new code, every agent updates itself from it on
+its next report, and the commit is tagged `v<version>` on GitHub.
 
 ## Versions
 
+One release line for the whole repo. The hub, the agent and avm share **MAJOR.MINOR**; only the patch number may
+differ.
+
 | What | Where | Bump when |
 |------|-------|-----------|
-| hub | `__version__` in `server/avalon_monitor/__init__.py` | every deploy (it busts the browsers' cached JS; deploy-hub warns when it is unchanged and refuses a lower one) |
-| agent | `AGENT_VERSION` in `agent/avalon_agent.py` | the agent changes |
-| avm | `AVM_VERSION` in `agent/avm.py` | avm changes |
+| hub | `__version__` in `server/avalon_monitor/__init__.py` (and the `?v=` strings in `static/*.js`) | **every deploy**. It is the release number: it names the git tag and busts the browsers' cached JS |
+| agent | `AGENT_VERSION` in `agent/avalon_agent.py` | the agent changes (patch), and on every MINOR or MAJOR bump of the hub |
+| avm | `AVM_VERSION` in `agent/avm.py` | avm changes (patch), and on every MINOR or MAJOR bump of the hub |
 
-Agents don't compare version numbers. They update whenever the sha256 of the script the hub serves differs from
-their own, and only if the new script is signed.
+- A **patch** release (1.19.0 → 1.19.1) bumps the hub. The agent and avm keep their number unless their file changed;
+  a file that did change takes the next patch number of its own.
+- A **minor** release (1.19.x → 1.20.0) sets all three to `1.20.0`. The two agent files change (their version line),
+  so the owner must sign them again even if nothing else in them changed. Plan minor bumps accordingly: a hub-only
+  feature that does not need the fleet to know can ship as a patch.
+- `tests/test_release.py` fails when the three do not share MAJOR.MINOR, and `deploy-hub.sh` refuses such a tree.
+
+Agents don't compare version numbers to decide whether to update. They update whenever the sha256 of the script the hub
+serves differs from their own, and only if the new script is signed (and, 1.10+, not older than their own).
+
+History: until 1.18.0 the three were numbered separately (hub 1.18.0, agent 1.12.0, avm 1.11.0). They were brought into
+step at 1.19.0 on 2026-12-01.
+
+## Release tags
+
+Every deployed release is a git tag on GitHub. `deploy-hub.sh` does it: after a successful deploy it creates the
+annotated tag `v<hub version>` at the deployed commit (the message lists the hub, agent and avm versions) and pushes
+it. So `git tag -l 'v*'` is the list of what was live, and `deploy/deploy-hub.sh v1.19.0` redeploys a release by name.
+
+- A version names one commit. If `v<version>` already exists at another commit, the deploy is refused: bump
+  `__version__`. (`--force` deploys anyway and tags nothing; redeploying the tagged commit itself is fine.)
+- A tag that cannot be created or pushed is a warning, never a failed deploy. Push it later with
+  `git push origin v<version>`.
+- `--rollback` moves no tags: the tag records what was released, not what is live now (`--status` shows that).
+- `sudo ./deploy/upgrade.sh` installs do not tag. Tag those by hand: `git tag -a v<version> <sha> -m "..."`, then push.
 
 ## Tests
 

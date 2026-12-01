@@ -15,6 +15,12 @@
 # automatically. agent/ (which every host self-updates from) is put in place only after that, so a release that gets
 # rolled back never reaches the fleet.
 #
+# Every deploy is a release with its own number and a git tag: after a successful deploy the commit is tagged
+# v<__version__> (annotated with the hub, agent and avm versions) and the tag is pushed to origin. A version that is
+# already tagged at another commit is refused: bump __version__ (--force deploys it anyway and tags nothing). The hub,
+# agent and avm versions must share MAJOR.MINOR (docs/RELEASING.md#versions). A tag that cannot be pushed is a warning,
+# not a failed deploy.
+#
 # --rollback restores the copy taken before the last successful deploy, and only while that deploy is what is live
 # (its commit in $STATE/current, its version on disk and on /healthz); --force restores it anyway. A deploy that
 # fails, or is interrupted (Ctrl-C, a dropped ssh: the previous code is put back as after a failed health check), keeps
@@ -55,6 +61,7 @@ version_in() { sed -nE 's/^__version__ = "([^"]+)".*/\1/p' "$1/server/avalon_mon
 version_lt() { [[ "$1" != "$2" ]] && printf '%s\n%s\n' "$1" "$2" | sort -V -C; }  # $1 < $2
 avm_version() { sed -nE 's/^AVM_VERSION = "([^"]+)".*/\1/p' "$1" 2>/dev/null || true; }
 agent_version() { sed -nE 's/^AGENT_VERSION = "([^"]+)".*/\1/p' "$1/agent/avalon_agent.py" 2>/dev/null || true; }
+minor_of() { [[ "$1" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]] && echo "${BASH_REMATCH[1]}" || true; }   # 1.19.3 -> 1.19; not x.y.z -> empty
 live_version() { curl -fsS -m 2 "$HUB/healthz" 2>/dev/null | sed -nE 's/.*"version":"([^"]+)".*/\1/p' || true; }
 meta() { sed -nE "s/^$1=//p" "$SNAP/meta" 2>/dev/null || true; }  # a field of the rollback copy's provenance record
 
@@ -262,7 +269,7 @@ esac
 # F-10: never prompt (GIT_TERMINAL_PROMPT=0; an ssh passphrase prompt in timeout's background process group just stops
 # until the time is up) and never hang - a fetch that fails or runs out of time falls back to the last fetched
 # origin/main, as a failed one always did
-GIT_TERMINAL_PROMPT=0 timeout -k 5 "$FETCH_TIMEOUT" git -C "$REPO_DIR" fetch --quiet origin </dev/null 2>/dev/null \
+GIT_TERMINAL_PROMPT=0 timeout -k 5 "$FETCH_TIMEOUT" git -C "$REPO_DIR" fetch --quiet --tags origin </dev/null 2>/dev/null \
   || echo "deploy: warning: cannot fetch origin (failed, or no answer in ${FETCH_TIMEOUT}s) - checking against the last fetched origin/main" >&2
 COMMIT=$(git -C "$REPO_DIR" rev-parse --verify --quiet "$REF^{commit}") || die "no such commit: $REF"
 SHORT=${COMMIT:0:7}
@@ -295,8 +302,22 @@ elif version_lt "$WANT" "$HAVE"; then
   # every host would then self-update DOWN to this commit's agent too
   [[ "$FORCE" == yes ]] || die "$SHORT ($REF) is v$WANT, older than the deployed v$HAVE - refusing a downgrade (stale local branch?). Use --rollback, or --force if you mean it"
   echo "deploy: warning: --force: downgrading v$HAVE -> v$WANT" >&2
-elif [[ "$HAVE" == "$WANT" ]]; then
-  echo "deploy: note: $SHORT has the same __version__ ($WANT) as the deployed hub - bump it so browsers drop cached JS"
+fi
+
+# --- one release, one number: hub, agent and avm share MAJOR.MINOR, and a version names exactly one commit
+AGENT_V=$(agent_version "$STAGE"); AVM_V=$(avm_version "$STAGE/agent/avm.py")
+for pair in "agent:$AGENT_V" "avm:$AVM_V"; do
+  comp=${pair%%:*}; cv=${pair#*:}
+  if [[ -n "$(minor_of "$WANT")" && -n "$(minor_of "$cv")" && "$(minor_of "$cv")" != "$(minor_of "$WANT")" ]]; then
+    die "$SHORT: versions out of step - hub $WANT, $comp $cv. Hub, agent and avm share MAJOR.MINOR (docs/RELEASING.md#versions)"
+  fi
+done
+TAG="v$WANT"
+TAGGED=$(git -C "$REPO_DIR" rev-parse --verify --quiet "refs/tags/$TAG^{commit}" || true)
+if [[ -n "$TAGGED" && "$TAGGED" != "$COMMIT" ]]; then
+  [[ "$FORCE" == yes ]] || die "$TAG is already the release at ${TAGGED:0:7}, and $SHORT is another commit - bump __version__ (a version names one commit). --force deploys $SHORT anyway and tags nothing"
+  echo "deploy: warning: --force: $TAG stays at ${TAGGED:0:7}; $SHORT is deployed without a tag" >&2
+  TAG=""
 fi
 
 # --- the test suite, on exactly the tree that ships (both attempts, when there are two, end up in tests.log)
@@ -382,6 +403,23 @@ if [[ "$agent" == yes ]] && ! put "$STAGE" agent; then
 fi
 log "deployed $SHORT ($REF) as v$WANT by $(id -un)$([[ $agent == yes ]] && echo ' incl. agent' || echo ', hub only')"
 echo "deployed $SHORT ($REF): hub v$WANT is live$([[ $agent == yes ]] && echo ' (agent/ updated too: hosts self-update on their next report)')"
+
+# --- the release tag: v<hub version> at the deployed commit, pushed so GitHub shows it. Never fails the deploy.
+if [[ -n "$TAG" ]]; then
+  if [[ -z "$TAGGED" ]]; then
+    git -C "$REPO_DIR" tag -a "$TAG" "$COMMIT" -m "Avalon Monitor $WANT" \
+        -m "hub $WANT, agent ${AGENT_V:-?}, avm ${AVM_V:-?}. Deployed $(date -I) by $(id -un)." 2>/dev/null \
+      || { echo "deploy: warning: could not create the tag $TAG (git identity?) - tag it by hand: git tag -a $TAG $SHORT" >&2; TAG=""; }
+  fi
+  if [[ -n "$TAG" ]]; then
+    if GIT_TERMINAL_PROMPT=0 timeout -k 5 "$FETCH_TIMEOUT" git -C "$REPO_DIR" push --quiet origin "refs/tags/$TAG" </dev/null 2>/dev/null; then
+      echo "tagged $TAG ($SHORT) and pushed the tag"; log "tagged $TAG at $SHORT"
+    else
+      echo "deploy: warning: $TAG is tagged locally but could not be pushed - run: git -C $REPO_DIR push origin $TAG" >&2
+      log "tagged $TAG at $SHORT (push FAILED)"
+    fi
+  fi
+fi
 
 # --- F-05: the root backup unit runs its own root-owned avm (no self-update, and this script cannot write it). Only a
 #     warning: an older avm still reports the backup; re-running the installer with the installed config keeps the

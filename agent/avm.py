@@ -114,7 +114,7 @@ import urllib.request
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 
-AVM_VERSION = "1.11.0"
+AVM_VERSION = "1.19.0"
 IS_WINDOWS = sys.platform.startswith("win")
 
 
