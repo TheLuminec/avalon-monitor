@@ -1442,7 +1442,7 @@ def cmd_agent(args: argparse.Namespace, hub: Hub) -> int:
 
 
 # >>> filebox client (vendored) >>>
-# `avm box ...` is filebox's own command-line client (the filebox repo, client/filebox, commit caedd6e),
+# `avm box ...` is filebox's own command-line client (the filebox repo, client/filebox, commit 48b03fc),
 # embedded verbatim so every host with avm has it. Do not edit here: change it there and re-vendor.
 _FILEBOX_CLIENT = r'''#!/usr/bin/env python3
 """filebox: send and fetch files through AVALON's filebox service.
@@ -1521,7 +1521,11 @@ def request(method, url, data=None, headers=None, stream_to=None, auth=True):
         try:
             msg = json.loads(body).get("error") or body.decode("utf-8", "replace")
         except Exception:
-            msg = body.decode("utf-8", "replace")[:300] or e.reason
+            # not from filebox itself: Cloudflare or nginx answered (their error pages are HTML)
+            hints = {413: "too large: 100 MB per file is the limit", 429: "too many requests; wait a minute and retry",
+                     502: "filebox is not answering; tell the System Coordinator", 503: "filebox is not answering; retry shortly",
+                     302: "got a login page, not the API: check FILEBOX_URL"}
+            msg = hints.get(e.code) or str(e.reason)
         raise Fail("%s (HTTP %d)" % (msg, e.code))
     except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
         raise Fail("cannot reach %s: %s" % (base_url(), getattr(e, "reason", e)))
