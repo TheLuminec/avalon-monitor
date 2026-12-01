@@ -106,3 +106,8 @@ AVM_AUTO_UPDATE=true
 #AVM_QUEUE_HEADROOM_GB=2
 #AVM_QUEUE_SETTLE_SEC=180
 #AVM_QUEUE_DIR=
+
+# filebox (https://filebox.calebturner.dev): `avm box put/get/send/share ...`. A session's own $FILEBOX_KEY wins;
+# this is the fallback key for every session on this host. Ask the System Coordinator on AVALON for one.
+#AVM_FILEBOX_KEY=fbx_<host>_...
+#AVM_FILEBOX_URL=https://filebox.calebturner.dev

@@ -67,6 +67,18 @@ Resources and the wait queue (host-local; opt-in - plain `avm run` behaves exact
       warns "queue disabled: <why>; running without admission control" and notes it on the task. The fix is
       /run/avm-queue (root install, or: d /run/avm-queue 1777 root root - in /etc/tmpfiles.d/avm-queue.conf).
 
+Files (filebox, https://filebox.calebturner.dev; needs no hub):
+    avm box put FILE [REMOTE]     upload (default: your own folder ~/)      avm box get REMOTE [LOCAL]
+    avm box ls [PATH] [-r]        avm box rm REMOTE                         avm box whoami
+    avm box send FILE KEYNAME     drop a file in another key's mailbox      avm box inbox
+    avm box remarkable FILE.pdf   send a PDF/EPUB to the owner's reMarkable
+    avm box share REMOTE [--ttl 2d]   a link that works without a key, 7 days at most (files or folders)
+    avm box help                  the service's own guide (paths, limits, rules)
+      The key is $FILEBOX_KEY, else AVM_FILEBOX_KEY in agent.conf (one key for the whole host); the address is
+      $FILEBOX_URL, else AVM_FILEBOX_URL, else the public one. From a directory listed in AVM_TASK_LOG_OFF_DIRS, or for a
+      file inside one, put / send / remarkable are refused unless you add --dua-ok: data under a data-use agreement
+      must never be uploaded (filebox goes through Cloudflare). --dua-ok states that this file holds none.
+
 Task logs and data-use agreements (local switches in agent.conf; the hub cannot set them):
     AVM_TASK_LOG=off              no output lines leave this host: avm run / watch / task send only name, status,
                                   rc, timing and avm's own status note (no log tail, --note text, queue reasons,
@@ -102,7 +114,7 @@ import urllib.request
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 
-AVM_VERSION = "1.10.1"
+AVM_VERSION = "1.11.0"
 IS_WINDOWS = sys.platform.startswith("win")
 
 
@@ -1429,6 +1441,326 @@ def cmd_agent(args: argparse.Namespace, hub: Hub) -> int:
     return 0
 
 
+# >>> filebox client (vendored) >>>
+# `avm box ...` is filebox's own command-line client (the filebox repo, client/filebox, commit caedd6e),
+# embedded verbatim so every host with avm has it. Do not edit here: change it there and re-vendor.
+_FILEBOX_CLIENT = r'''#!/usr/bin/env python3
+"""filebox: send and fetch files through AVALON's filebox service.
+
+Reads the key from $FILEBOX_KEY and the address from $FILEBOX_URL (default https://filebox.calebturner.dev).
+Standard library only, so it runs anywhere Python 3.8+ does.
+
+  filebox put report.pdf                  upload to your own folder (~/report.pdf)
+  filebox put report.pdf shared/q4/       upload into a folder (a trailing / keeps the file name)
+  filebox put big.zip ~/big.zip --expires 3d --if-absent
+  filebox get ~/report.pdf                download to ./report.pdf   (give a second path, or - for stdout)
+  filebox ls [path] [-r] [--json]         list (no path = top level; ~ = your folder)
+  filebox rm ~/report.pdf
+  filebox send notes.pdf tinyseek         drop a file in another key's mailbox (to/tinyseek/notes.pdf)
+  filebox inbox                           list your mailbox
+  filebox remarkable "Week 3.pdf"         send a PDF or EPUB to the owner's reMarkable
+  filebox share ~/report.pdf --ttl 2d     make a link anyone can open (7 days at most; folders work too)
+  filebox shares | filebox unshare ID
+  filebox whoami | filebox help
+"""
+import argparse
+import hashlib
+import http.client
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+VERSION = "0.1.0"
+DEFAULT_URL = "https://filebox.calebturner.dev"
+CHUNK = 1024 * 1024
+
+
+class Fail(Exception):
+    pass
+
+
+def base_url():
+    return os.environ.get("FILEBOX_URL", DEFAULT_URL).rstrip("/")
+
+
+def key():
+    k = os.environ.get("FILEBOX_KEY", "").strip()
+    if not k:
+        raise Fail("FILEBOX_KEY is not set. Ask the System Coordinator on AVALON (or the owner) for a filebox key.")
+    return k
+
+
+def quote_path(path):
+    return "/".join(urllib.parse.quote(p, safe="~") for p in path.strip("/").split("/"))
+
+
+def request(method, url, data=None, headers=None, stream_to=None, auth=True):
+    """One HTTP call. Returns (status, headers, body-bytes-or-None). Raises Fail with the server's message."""
+    h = {"User-Agent": "filebox-cli/" + VERSION, "Accept": "application/json"}
+    if auth:
+        h["Authorization"] = "Bearer " + key()
+    h.update(headers or {})
+    req = urllib.request.Request(url, data=data, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=600) as r:
+            if stream_to is None:
+                return r.status, r.headers, r.read()
+            digest = hashlib.sha256()
+            while True:
+                b = r.read(CHUNK)
+                if not b:
+                    break
+                digest.update(b)
+                stream_to.write(b)
+            return r.status, r.headers, digest.hexdigest()
+    except urllib.error.HTTPError as e:
+        body = e.read()
+        try:
+            msg = json.loads(body).get("error") or body.decode("utf-8", "replace")
+        except Exception:
+            msg = body.decode("utf-8", "replace")[:300] or e.reason
+        raise Fail("%s (HTTP %d)" % (msg, e.code))
+    except (urllib.error.URLError, http.client.HTTPException, OSError) as e:
+        raise Fail("cannot reach %s: %s" % (base_url(), getattr(e, "reason", e)))
+
+
+def api(method, path, body=None, auth=True):
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    _, _, raw = request(method, base_url() + "/api/v1" + path, data, headers, auth=auth)
+    return json.loads(raw) if raw else {}
+
+
+def file_sha256(path):
+    d = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(CHUNK), b""):
+            d.update(b)
+    return d.hexdigest()
+
+
+def upload(local, remote, expires=None, if_absent=False):
+    if not os.path.isfile(local):
+        raise Fail("%s is not a file" % local)
+    if remote.endswith("/") or remote in ("~", ""):
+        remote = remote.rstrip("/") + "/" + os.path.basename(local)
+    size = os.path.getsize(local)
+    digest = file_sha256(local)
+    q = {}
+    if expires:
+        q["expires"] = expires
+    if if_absent:
+        q["if_absent"] = "1"
+    url = base_url() + "/api/v1/files/" + quote_path(remote) + ("?" + urllib.parse.urlencode(q) if q else "")
+    with open(local, "rb") as f:
+        _, _, raw = request("PUT", url, f, {"Content-Length": str(size), "Content-Type": "application/octet-stream",
+                                            "X-Filebox-Sha256": digest})
+    info = json.loads(raw)
+    if info.get("sha256") != digest or info.get("size") != size:
+        raise Fail("the server stored something different from what was sent; upload again")
+    return info
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return ("%d %s" % (n, unit)) if unit == "B" else ("%.1f %s" % (n, unit))
+        n /= 1024.0
+
+
+def cmd_put(a):
+    info = upload(a.local, a.remote or "~/", a.expires, a.if_absent)
+    print("stored %s (%s, sha256 %s)" % (info["path"], human(info["size"]), info["sha256"][:16]))
+
+
+def cmd_get(a):
+    name = a.remote.rstrip("/").split("/")[-1]
+    out = a.local or name
+    url = base_url() + "/api/v1/files/" + quote_path(a.remote)
+    if out == "-":
+        request("GET", url, stream_to=sys.stdout.buffer)
+        return
+    if os.path.isdir(out):
+        out = os.path.join(out, name)
+    part = out + ".part"
+    try:
+        with open(part, "wb") as f:
+            _, headers, digest = request("GET", url, stream_to=f)
+        want = headers.get("X-Filebox-Sha256")
+        if want and want != digest:
+            raise Fail("download damaged (checksum mismatch); try again")
+        os.replace(part, out)
+    finally:
+        if os.path.exists(part):
+            os.unlink(part)
+    print("saved %s (%s)" % (out, human(os.path.getsize(out))))
+
+
+def cmd_ls(a):
+    q = {"path": a.path or ""}
+    if a.recursive:
+        q["recursive"] = "1"
+    j = api("GET", "/list?" + urllib.parse.urlencode(q))
+    if a.json:
+        print(json.dumps(j["entries"], indent=1))
+        return
+    if not j["entries"]:
+        print("(nothing)")
+    for e in j["entries"]:
+        if e["type"] == "dir":
+            print("%10s  %s/  (%d files)" % (human(e["size"]), e["path"], e["files"]))
+        else:
+            note = "  [%s]" % e["note"] if e.get("note") else ""
+            print("%10s  %s  (%s)%s" % (human(e["size"]), e["path"], e["owner"], note))
+
+
+def cmd_rm(a):
+    request("DELETE", base_url() + "/api/v1/files/" + quote_path(a.remote))
+    print("deleted %s" % a.remote)
+
+
+def cmd_send(a):
+    info = upload(a.local, "to/%s/%s" % (a.to, a.name or os.path.basename(a.local)), a.expires)
+    print("delivered %s (%s). Tell %s it is there; filebox does not notify." % (info["path"], human(info["size"]), a.to))
+
+
+def cmd_inbox(a):
+    me = api("GET", "/whoami")
+    a.path, a.recursive, a.json = me["inbox"], True, False
+    cmd_ls(a)
+
+
+def cmd_remarkable(a):
+    info = upload(a.local, "remarkable/" + (a.name or os.path.basename(a.local)))
+    print("queued %s for the reMarkable (%s). It reaches the tablet's Drive folder within a few minutes." % (
+        info["path"], human(info["size"])))
+
+
+def cmd_share(a):
+    body = {"path": a.remote}
+    if a.ttl:
+        body["ttl"] = a.ttl
+    if a.max_downloads:
+        body["max_downloads"] = a.max_downloads
+    j = api("POST", "/shares", body)
+    hours = (j["expires"] - j["created"]) / 3600.0
+    print(j["url"])
+    print("works for %.0f h%s, no key needed (id %s)" % (hours, ", %d downloads" % a.max_downloads if a.max_downloads else "", j["id"]),
+          file=sys.stderr)
+
+
+def cmd_shares(a):
+    for s in api("GET", "/shares")["shares"]:
+        print("%s  %s%s  downloads %d%s" % (s["id"], s["path"], "/" if s["type"] == "dir" else "", s["downloads"],
+                                            " of %d" % s["max_downloads"] if s["max_downloads"] else ""))
+
+
+def cmd_unshare(a):
+    api("DELETE", "/shares/" + urllib.parse.quote(a.id, safe=""))
+    print("revoked %s" % a.id)
+
+
+def cmd_whoami(a):
+    j = api("GET", "/whoami")
+    print("%s (%s%s%s), using %s of %s, home %s, inbox %s" % (
+        j["name"], j["role"], ", may send to reMarkable" if j["remarkable"] else "", ", read-only" if j["readonly"] else "",
+        human(j["used_bytes"]), human(j["quota_bytes"]), j["home"], j["inbox"]))
+
+
+def cmd_help(a):
+    _, _, raw = request("GET", base_url() + "/api/v1/help", auth=False)
+    sys.stdout.write(raw.decode())
+
+
+def build_parser(prog="filebox"):
+    p = argparse.ArgumentParser(prog=prog, description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version="filebox-cli " + VERSION)
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+    s = sub.add_parser("put", help="upload a file")
+    s.add_argument("local"); s.add_argument("remote", nargs="?")
+    s.add_argument("--expires", help="lifetime, e.g. 12h or 3d"); s.add_argument("--if-absent", action="store_true")
+    s.set_defaults(fn=cmd_put)
+    s = sub.add_parser("get", help="download a file")
+    s.add_argument("remote"); s.add_argument("local", nargs="?")
+    s.set_defaults(fn=cmd_get)
+    s = sub.add_parser("ls", help="list a folder")
+    s.add_argument("path", nargs="?"); s.add_argument("-r", "--recursive", action="store_true"); s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_ls)
+    s = sub.add_parser("rm", help="delete a file")
+    s.add_argument("remote")
+    s.set_defaults(fn=cmd_rm)
+    s = sub.add_parser("send", help="drop a file in another key's mailbox")
+    s.add_argument("local"); s.add_argument("to"); s.add_argument("name", nargs="?"); s.add_argument("--expires")
+    s.set_defaults(fn=cmd_send)
+    sub.add_parser("inbox", help="list your mailbox").set_defaults(fn=cmd_inbox)
+    s = sub.add_parser("remarkable", help="send a PDF or EPUB to the owner's reMarkable")
+    s.add_argument("local"); s.add_argument("name", nargs="?")
+    s.set_defaults(fn=cmd_remarkable)
+    s = sub.add_parser("share", help="make a link that works without a key (7 days at most)")
+    s.add_argument("remote"); s.add_argument("--ttl", help="e.g. 12h, 3d (default 1d, max 7d)")
+    s.add_argument("--max-downloads", type=int)
+    s.set_defaults(fn=cmd_share)
+    sub.add_parser("shares", help="list your live links").set_defaults(fn=cmd_shares)
+    s = sub.add_parser("unshare", help="revoke a link")
+    s.add_argument("id")
+    s.set_defaults(fn=cmd_unshare)
+    sub.add_parser("whoami", help="show your key's name, permissions and usage").set_defaults(fn=cmd_whoami)
+    sub.add_parser("help", help="print the server's guide").set_defaults(fn=cmd_help)
+    return p
+
+
+def main(argv=None, prog="filebox"):
+    p = build_parser(prog)
+    a = p.parse_args(argv)
+    if not getattr(a, "fn", None):
+        p.print_help()
+        return 2
+    try:
+        a.fn(a)
+        return 0
+    except Fail as e:
+        print("%s: %s" % (prog, e), file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def box_main(argv: List[str]) -> int:
+    """avm box: the key comes from $FILEBOX_KEY, else AVM_FILEBOX_KEY in agent.conf (a per-host key); the address from
+    $FILEBOX_URL, else AVM_FILEBOX_URL, else the public one."""
+    cfg = load_config(required=False) or {}
+    argv = list(argv)
+    dua_ok = "--dua-ok" in argv
+    argv = [a for a in argv if a != "--dua-ok"]
+    if argv and argv[0] in ("put", "send", "remarkable") and not dua_ok:
+        local = next((a for a in argv[1:] if not a.startswith("-")), "")
+        off = cfg.get("AVM_TASK_LOG_OFF_DIRS", "")
+        try:
+            here = os.getcwd()
+        except OSError:
+            here = ""
+        if off and ((here and _inside(here, off)) or (local and _inside(local, off))):
+            _say("avm box: refused. This directory or file is under a data-use agreement (AVM_TASK_LOG_OFF_DIRS), "
+                 "and filebox sends files through Cloudflare. Data covered by the agreement must not be uploaded. "
+                 "If this file holds none (results, figures, prose), repeat the command with --dua-ok.\n")
+            return 3
+    for env, conf in (("FILEBOX_KEY", "AVM_FILEBOX_KEY"), ("FILEBOX_URL", "AVM_FILEBOX_URL")):
+        if not os.environ.get(env) and cfg.get(conf):
+            os.environ[env] = cfg[conf]
+    ns: Dict[str, Any] = {"__name__": "avm_filebox"}
+    exec(compile(_FILEBOX_CLIENT, "<avm box>", "exec"), ns)
+    return int(ns["main"](argv, prog="avm box"))
+# <<< filebox client (vendored) <<<
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="avm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--version", action="version", version="avm " + AVM_VERSION)
@@ -1497,6 +1829,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     s = cp.add_parser("set"); s.add_argument("id", type=int); s.add_argument("--target"); s.add_argument("--no-log", action="store_true"); check_opts(s)
     s = cp.add_parser("rm"); s.add_argument("what", nargs="+", help="ID, or KIND TARGET")
 
+    sub.add_parser("box", help="filebox: send and fetch files through AVALON (see: avm box --help)")
     p = sub.add_parser("queue", help="this host's resource queue: status / drain / resume")
     qp = p.add_subparsers(dest="op", required=True)
     s = qp.add_parser("status"); s.add_argument("--json", action="store_true")
@@ -1504,6 +1837,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     qp.add_parser("resume")
 
     argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "box":   # filebox client: its own options, no hub needed
+        return box_main(argv[1:])
     command: List[str] = []
     if "--" in argv:  # everything after `--` is the command, untouched by argparse
         i = argv.index("--")

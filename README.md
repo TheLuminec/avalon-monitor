@@ -97,6 +97,12 @@ avm results push myproject docs/results/dashboard.json      # publish a results 
   `AVM_TASK_LOG_OFF_DIRS=<dir>,...` does the same for runs started inside those directories. `avm run --no-log` /
   `--log` force it per run. The hub can't change any of these. See
   [docs/HOSTS.md → data-use agreements](docs/HOSTS.md#hosts-with-data-use-agreements).
+* **Files: `avm box`.** `avm box put report.pdf`, `avm box get ~/report.pdf`, `avm box send notes.pdf <key>`,
+  `avm box remarkable paper.pdf`, `avm box share ~/report.pdf --ttl 2d` talk to filebox
+  (`https://filebox.calebturner.dev`, a separate service: repo `~/Projects/filebox` on AVALON), not to the hub. The key
+  is the session's `$FILEBOX_KEY`, else `AVM_FILEBOX_KEY` in `agent.conf` (one key for the host). `avm box help` prints
+  the service's guide. Inside an `AVM_TASK_LOG_OFF_DIRS` directory, or for a file in one, uploads are refused unless
+  `--dua-ok` is given: data under a data-use agreement must never be uploaded, and the flag states the file holds none.
 
 **Resources and the wait queue** (host-local, opt-in):
 
