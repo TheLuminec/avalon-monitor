@@ -67,5 +67,5 @@ Agents self-update from this hub: every enrolled agent (1.2+) replaces itself wi
 $APP_DIR/agent/avalon_agent.py on its next report when the file changes.
 Check with: avalon-monitor-manage agents
 
-Next: docs/CLOUDFLARE.md to publish it at monitor.avalontech.xyz behind Cloudflare Access.
+Next: docs/CLOUDFLARE.md to publish it at monitor.calebturner.dev behind Cloudflare Access.
 MSG

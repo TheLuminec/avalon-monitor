@@ -1,4 +1,4 @@
-# Publishing the dashboard at `monitor.avalontech.xyz`
+# Publishing the dashboard at `monitor.calebturner.dev`
 
 The hub listens on AVALON at `:8787`. Agents reach it over Tailscale; the
 browser reaches it through the existing Cloudflare Tunnel (`avalon-tunnel`),
@@ -14,31 +14,41 @@ a 401/403 and nothing else.
 
 ## 1. Add the tunnel ingress rule (on AVALON)
 
+> **On AVALON the tunnel's routes are managed in the Cloudflare dashboard** (Zero Trust → Networks → Tunnels →
+> avalon-tunnel → Public Hostnames), not in `/etc/cloudflared/config.yml`: cloudflared logs "Updated to new
+> configuration" on connect and ignores the local ingress list. There, add `monitor.calebturner.dev` → HTTP →
+> `localhost:8787` in the dashboard and skip the file edit below. The file route applies to a locally managed tunnel.
+>
+> The dashboard moved from `monitor.avalontech.xyz` to `monitor.calebturner.dev` on 2026-12-07 by changing the
+> public hostname and the domain of the same Access application, which keeps its AUD tag. The hub needed no change
+> beyond `AVM_PUBLIC_URL`: requests that arrive through Cloudflare pass the Host check and are judged by their Access
+> token alone.
+
 Edit `/etc/cloudflared/config.yml` (this is the file the `cloudflared` service
 actually uses; `~/.cloudflared/config.yml` is a stale copy). Insert the rule
 **before** the final `http_status:404` entry:
 
 ```yaml
-  - hostname: monitor.avalontech.xyz
+  - hostname: monitor.calebturner.dev
     service: http://localhost:8787
 ```
 
 Then create the DNS record for the hostname and restart the tunnel:
 
 ```bash
-cloudflared tunnel route dns avalon-tunnel monitor.avalontech.xyz
+cloudflared tunnel route dns avalon-tunnel monitor.calebturner.dev
 sudo cloudflared --config /etc/cloudflared/config.yml tunnel ingress validate
 sudo systemctl restart cloudflared
 ```
 
-At this point `https://monitor.avalontech.xyz` answers **403 "Cloudflare Access
+At this point `https://monitor.calebturner.dev` answers **403 "Cloudflare Access
 is not configured on this server"** — that is the hub refusing tunnel traffic
 until Access is set up. Good.
 
 ## 2. Create the Access application (Zero Trust dashboard)
 
 1. <https://one.dash.cloudflare.com> → **Access → Applications → Add an application → Self-hosted**.
-2. Application name: `Avalon Monitor`. Domain: `monitor.avalontech.xyz`.
+2. Application name: `Avalon Monitor`. Domain: `monitor.calebturner.dev`.
    Session duration: 24h is comfortable for a personal dashboard.
 3. **Policy**: name `Owner`, action *Allow*, include → *Emails* → `you@example.com` (the address you sign in with)
    (add more emails, or an *Emails ending in* rule, as you like).
@@ -47,7 +57,7 @@ until Access is set up. Good.
 4. Save. Open the application's **Overview** tab and copy the
    **Application Audience (AUD) Tag**.
 5. Your **team domain** is under **Settings → Custom Pages** (looks like
-   `avalontech.cloudflareaccess.com`).
+   `<team>.cloudflareaccess.com`).
 
 Optional hardening in the same application:
 * **Settings → Cookie settings**: enable *HTTP Only* and *Binding cookie*.
@@ -60,9 +70,9 @@ Optional hardening in the same application:
 sudo nano /etc/avalon-monitor/monitor.env
 ```
 ```ini
-AVM_ACCESS_TEAM_DOMAIN=avalontech.cloudflareaccess.com
+AVM_ACCESS_TEAM_DOMAIN=<team>.cloudflareaccess.com
 AVM_ACCESS_AUD=<the AUD tag from step 2>
-AVM_PUBLIC_URL=https://monitor.avalontech.xyz
+AVM_PUBLIC_URL=https://monitor.calebturner.dev
 # optional: only these Access identities may change things (empty = anyone the Access policy admits)
 #AVM_OPERATORS=you@example.com
 ```
@@ -71,7 +81,7 @@ sudo systemctl restart avalon-monitor
 journalctl -u avalon-monitor -n 5   # expect: "Cloudflare Access verification enabled"
 ```
 
-Visit `https://monitor.avalontech.xyz` → Cloudflare login page → dashboard.
+Visit `https://monitor.calebturner.dev` → Cloudflare login page → dashboard.
 The user chip in the top-right shows the email from the Access token.
 
 `AVM_PUBLIC_URL` is more than a label. Its host is on the hub's Host allowlist, and the tailnet dashboard (which is
@@ -119,7 +129,7 @@ beacon is blocked; the dashboard works), but noisy. Pick one:
 * **Disable analytics for this hostname** (recommended — there is nothing to
   measure on a private dashboard): Cloudflare dashboard → **Web Analytics** →
   the site → *Manage site* → disable automatic setup, or a **Configuration Rule**
-  for `monitor.avalontech.xyz` with *Disable Real User Monitoring*. Then set
+  for `monitor.calebturner.dev` with *Disable Real User Monitoring*. Then set
   `AVM_CSP_SCRIPT_EXTRA=` (empty) in `monitor.env` to keep the CSP strict.
 * **Keep analytics**: the default `AVM_CSP_SCRIPT_EXTRA=https://static.cloudflareinsights.com`
   lets the beacon load. The inline snippet still trips the CSP once per page

@@ -8,7 +8,7 @@ from every machine, live on one page.
   7 days of raw samples + 90 days of 1-minute rollups by default.
 * **Agents** are a single Python file that runs on Linux (x86 & ARM/Raspberry Pi),
   Windows and macOS, and push over **Tailscale** with a per-host token.
-* **Dashboard** is published at `https://monitor.avalontech.xyz` through the
+* **Dashboard** is published at `https://monitor.calebturner.dev` through the
   existing Cloudflare Tunnel and locked behind **Cloudflare Access**; the hub
   independently verifies the Access token on every request. On the tailnet the
   same dashboard is read-only: every change needs an Access login
@@ -34,7 +34,7 @@ from every machine, live on one page.
                               └─────────┬──────────┘
                      cloudflared tunnel │ (localhost only)
                               ┌─────────▼──────────┐
-                              │  Cloudflare Access │  → https://monitor.avalontech.xyz
+                              │  Cloudflare Access │  → https://monitor.calebturner.dev
                               └────────────────────┘
 ```
 
@@ -413,7 +413,7 @@ ingest (Tailscale encrypts the hop).
 
 A **Respawn agent** button (host page) re-execs an agent in place; it rides the same reply channel as checks.
 
-## 3. Publish it at `monitor.avalontech.xyz`
+## 3. Publish it at `monitor.calebturner.dev`
 
 Follow [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md): one ingress rule in
 `/etc/cloudflared/config.yml`, one Access application, three lines in
