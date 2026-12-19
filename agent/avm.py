@@ -35,13 +35,36 @@ Checks on this host (shown on its dashboard page; agents may manage their own):
     avm check add KIND TARGET [--label "R4 chain"] [--ttl 12h] [--notify self|new|none] [--cwd DIR] [--with-log]
                               [--cooldown 30m] [--daily-cap 6]
         KIND: process | file (path:max-age-s) | tcp (host:port) | mount | content | marker (glob[::regex])
-              | nonempty | unit ([user:]name) | job ([user:]glob scope) | memory (free-GB floor, one per host)
+              | nonempty | unit ([system:|user:]name - must be ACTIVE; name::idle for a oneshot that may rest)
+              | http (URL[::status[::text]], e.g. http://127.0.0.1:8002/healthz::200 or https://x.org/admin::302)
+              | job ([user:]glob scope) | memory (free-GB floor, one per host)
+        --service NAME  make it a probe of that service (see below); --optional: failing only degrades the service
         --notify self   when it goes ok -> failing, wake THIS Claude session (resumed, read-only) with an alert;
                         new = a fresh read-only session in --cwd. Guard-railed: cooldown, daily cap, one open alert
                         until it recovers, held while the session is mid-turn. Alerts carry paths/ids/exit codes,
                         never file contents; --with-log adds related avm task log tails (leave off for DUA data).
         --ttl 12h       remove the check by itself afterwards (e.g. when a chain will be finished).
-    avm check set ID [same options] [--target T] [--no-log]       avm check rm ID | KIND TARGET
+    avm check set ID [same options] [--target T] [--no-log] [--service NAME|none] [--optional|--required]
+    avm check rm ID | KIND TARGET
+
+Services on this host (the dashboard's Services page): a service is a named group of probes - its unit, its port,
+its health URL, a timer - with ONE state (ok / degraded / down), one row and ONE alert that lists every failing probe.
+
+    avm service list [--json]            avm service show NAME [--json]
+    avm service add NAME [--title "Quantum slicer"] [--desc "..."] [--url https://...] [--link LABEL=URL]...
+                         [--category public] [--unit system:x.service]... [--tcp 127.0.0.1:8095]...
+                         [--http URL[::status[::text]]]... [--probe KIND TARGET]... [--optional KIND TARGET]...
+                         [--adopt ID,ID...] [--adopt-optional ID,...]
+                         [--notify self|new|none] [--cwd DIR] [--with-log] [--cooldown 30m] [--daily-cap 6] [--grace 45s]
+        --adopt         existing checks (their IDs from avm check list) become its probes; a probe never alerts by
+                        itself - set the responder on the service.
+        --optional      a probe that only DEGRADES the service when it fails (a side timer, a public URL); a failing
+                        required probe makes it DOWN.
+        --grace 45s     how long it must stay not-ok before the alert goes out (a restart blip never alerts).
+    avm service set NAME [same options] [--name NEW] [--drop ID,...] [--no-log]
+    avm service mute NAME 30m ["why"]    before planned work: no alert until then (4 h at most; it goes out
+    avm service unmute NAME              afterwards if the service is still not ok)
+    avm service rm NAME [--delete-probes]     (its probes become standalone checks again unless --delete-probes)
 
 Resources and the wait queue (host-local; opt-in - plain `avm run` behaves exactly as before):
 
@@ -110,11 +133,13 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from typing import Any, Dict, List, Optional, Tuple
 
-AVM_VERSION = "1.19.0"
+AVM_VERSION = "1.20.0"
+CHECK_KINDS = ("process", "file", "tcp", "mount", "content", "marker", "nonempty", "unit", "http", "job", "memory")
 IS_WINDOWS = sys.platform.startswith("win")
 
 
@@ -1147,6 +1172,10 @@ def _check_body(args: argparse.Namespace) -> Dict[str, Any]:
         body["cooldown_min"] = (_duration(args.cooldown) or 0) / 60
     if getattr(args, "daily_cap", None) is not None:
         body["daily_cap"] = args.daily_cap
+    if getattr(args, "service", None) is not None:
+        body["service"] = args.service
+    if getattr(args, "optional_probe", None) is not None:
+        body["optional"] = args.optional_probe
     return body
 
 
@@ -1160,8 +1189,174 @@ def _check_line(c: Dict[str, Any]) -> str:
         resp += " (pending)"
     exp = (" · expires in %s" % _fmt_dur(c["expires"] - time.time())) if c.get("expires") else ""
     detail = ((c.get("result") or {}).get("detail") or c.get("detail") or "")[:60]
+    if c.get("service_id"):
+        resp = "via its service"
     return "%s %4d  %-9s %-36s %-18s %-22s %s%s" % (mark, c["id"], c["kind"], c["target"][:36], (c.get("label") or "")[:18],
                                                   resp[:22], detail, exp)
+
+
+# ----------------------------------------------------------------- service
+PATH_KINDS = ("file", "mount", "content", "nonempty")
+STATE_MARK = {"ok": "✓", "degraded": "!", "down": "✗", "failing": "✗", "unknown": "?"}
+
+
+def _ids(v: Optional[str]) -> List[int]:
+    out = []
+    for x in re.split(r"[,\s]+", v or ""):
+        if x:
+            if not x.lstrip("#").isdigit():
+                raise ValueError("%r is not a check ID (see avm check list)" % x)
+            out.append(int(x.lstrip("#")))
+    return out
+
+
+def _service_body(args: argparse.Namespace) -> Dict[str, Any]:
+    body = _check_body(args)       # the responder options mean the same on a service
+    body.pop("label", None)
+    body.pop("ttl_sec", None)
+    for arg, key in (("title", "title"), ("desc", "description"), ("url", "url"), ("category", "category")):
+        if getattr(args, arg, None) is not None:
+            body[key] = getattr(args, arg)
+    if getattr(args, "grace", None) is not None:
+        body["grace_sec"] = _duration(args.grace) or 0
+    if getattr(args, "link", None):
+        links = []
+        for item in args.link:
+            label, sep, url = item.partition("=")
+            if not sep or not re.match(r"^https?://", url):
+                label, url = "", item
+            if not re.match(r"^https?://", url):
+                raise ValueError("--link takes LABEL=URL (http or https), not %r" % item)
+            links.append({"label": label.strip(), "url": url.strip()})
+        body["links"] = links
+    probes = []
+    for kind in ("unit", "tcp", "http"):
+        probes += [{"kind": kind, "target": t} for t in (getattr(args, kind, None) or [])]
+    for optional, pairs in ((False, getattr(args, "probe", None)), (True, getattr(args, "optional", None))):
+        for kind, target in pairs or []:
+            if kind not in CHECK_KINDS:
+                raise ValueError("unknown probe kind %r (one of: %s)" % (kind, ", ".join(CHECK_KINDS)))
+            probes.append({"kind": kind, "target": os.path.expanduser(target) if kind in PATH_KINDS else target, "optional": optional})
+    if probes:
+        body["probes"] = probes
+    for arg, key in (("adopt", "adopt"), ("adopt_optional", "adopt_optional"), ("drop", "drop")):
+        ids = _ids(getattr(args, arg, None))
+        if ids:
+            body[key] = ids
+    return body
+
+
+def _service_line(s: Dict[str, Any]) -> str:
+    state = s.get("state") or "unknown"
+    if not s.get("host_online", True):
+        state = "unknown"
+    c = s.get("counts") or {}
+    probes = "%d/%d ok" % (c.get("ok", 0), c.get("total", 0))
+    up = (s.get("uptime") or {}).get("7d")
+    resp = s.get("notify") or "-"
+    if s.get("open_job"):
+        resp += " (alert #%s open)" % s["open_job"]
+    elif s.get("pending"):
+        resp += " (pending)"
+    if s.get("muted"):
+        resp += " (muted)"
+    since = (" for %s" % _fmt_dur(time.time() - s["since"])) if s.get("since") and state != "unknown" else ""
+    return "%s %-18s %-9s%-10s %-9s %-8s %-24s %s" % (
+        STATE_MARK.get(state, " "), s["name"][:18], state, since[:10], probes, ("%.2f%%" % up) if up is not None else "-",
+        resp[:24], (s.get("detail") or s.get("title") or s.get("description") or "")[:70])
+
+
+def _service_show(s: Dict[str, Any]) -> None:
+    print(_service_line(s))
+    for label, key in (("title", "title"), ("about", "description"), ("url", "url"), ("category", "category")):
+        if s.get(key):
+            print("  %-9s %s" % (label, s[key]))
+    for ln in s.get("links") or []:
+        print("  %-9s %s%s" % ("link", (ln.get("label") + ": ") if ln.get("label") else "", ln.get("url")))
+    info = s.get("info") or {}
+    bits = []
+    if info.get("since"):
+        bits.append("running for %s" % _fmt_dur(time.time() - info["since"]))
+    if info.get("restarts") is not None:
+        bits.append("%d restart%s by systemd" % (info["restarts"], "" if info["restarts"] == 1 else "s"))
+    if info.get("memory"):
+        bits.append("%.0f MB" % (info["memory"] / 1048576.0))
+    if info.get("ms") is not None:
+        bits.append("answers in %.0f ms" % info["ms"])
+    if bits:
+        print("  %-9s %s" % ("now", ", ".join(bits)))
+    up = s.get("uptime") or {}
+    if any(v is not None for v in up.values()):
+        print("  %-9s %s" % ("uptime", "  ".join("%s %s" % (k, ("%.2f%%" % v) if v is not None else "-") for k, v in up.items())))
+    print("  %-9s %s, grace %gs, cooldown %g min, at most %s per 24 h%s" % (
+        "alerts", s.get("notify") or "nobody", s.get("grace_sec") or 0, s.get("cooldown_min") or 30, s.get("daily_cap") or 6,
+        (", held: %s" % s["hold_reason"]) if s.get("pending") and s.get("hold_reason") else ""))
+    print("  probes:")
+    for c in s.get("probes") or []:
+        detail = ((c.get("result") or {}).get("detail") or c.get("detail") or "")[:60]
+        print("    %s %4d  %-9s %-44s %s%s" % (STATE_MARK.get(c.get("state") or "unknown", " "), c["id"], c["kind"], c["target"][:44],
+                                              "(optional) " if c.get("optional") else "", detail))
+    if not s.get("probes"):
+        print("    none yet: avm service set %s --unit ... --tcp ... --http ...  or  --adopt ID,ID" % s["name"])
+    for e in (s.get("events") or [])[:12]:
+        print("  %s  %-7s %s%s" % (time.strftime("%m-%d %H:%M", time.localtime(e["ts"])), e["kind"],
+                                  (e["state"] + " ") if e.get("state") else "", (e.get("detail") or "")[:110]))
+
+
+def cmd_service(args: argparse.Namespace, hub: Hub) -> int:
+    try:
+        if args.op == "list":
+            got = hub.call("/agent/services", method="GET")
+            rows = got.get("services", [])
+            if args.json:
+                print(json.dumps(got, indent=1))
+                return 0
+            if not rows:
+                print("no services on this host (avm service add NAME --unit ... --tcp ... --http ...)")
+            for s in rows:
+                print(_service_line(s))
+            alone = got.get("standalone") or []
+            if alone:
+                bad = sum(1 for c in alone if c.get("state") == "failing")
+                print("+ %d standalone check%s%s (avm check list)" % (len(alone), "" if len(alone) == 1 else "s", (", %d failing" % bad) if bad else ""))
+            return 0
+        ref = urllib.parse.quote(args.name, safe="")
+        if args.op == "show":
+            s = hub.call("/agent/services/" + ref, method="GET")["service"]
+            if args.json:
+                print(json.dumps(s, indent=1))
+            else:
+                _service_show(s)
+            return 0
+        if args.op == "add":
+            s = hub.call("/agent/services", dict(_service_body(args), name=args.name))["service"]
+            print("service %s: %d probe%s%s" % (s["name"], len(s["probes"]), "" if len(s["probes"]) == 1 else "s",
+                                               " -> notifies %s" % s["notify"] if s.get("notify") else " (no responder: add --notify self)"))
+            return 0
+        if args.op == "set":
+            body = _service_body(args)
+            if getattr(args, "new_name", None):
+                body["name"] = args.new_name
+            if not body:
+                sys.stderr.write("avm service set: nothing to change\n")
+                return 2
+            _service_show(hub.call("/agent/services/" + ref, body, method="PATCH")["service"])
+            return 0
+        if args.op in ("mute", "unmute"):
+            secs = (_duration(args.duration) or 0) if args.op == "mute" else 0
+            if args.op == "mute" and secs <= 0:
+                raise ValueError("mute for how long? e.g. avm service mute %s 30m" % args.name)
+            s = hub.call("/agent/services/%s/mute" % ref, {"seconds": secs, "note": getattr(args, "note", None)})["service"]
+            print("%s: %s" % (s["name"], ("muted until " + time.strftime("%H:%M", time.localtime(s["muted_until"]))) if s.get("muted") else "not muted"))
+            return 0
+        if args.op == "rm":
+            hub.call("/agent/services/%s%s" % (ref, "?probes=delete" if args.delete_probes else ""), method="DELETE")
+            print("removed service %s%s" % (args.name, " and its probes" if args.delete_probes else " (its probes are standalone checks now)"))
+            return 0
+    except ValueError as e:
+        sys.stderr.write("avm service: %s\n" % e)
+        return 2
+    return 2
 
 
 def cmd_check(args: argparse.Namespace, hub: Hub) -> int:
@@ -1177,7 +1372,7 @@ def cmd_check(args: argparse.Namespace, hub: Hub) -> int:
                 print(_check_line(c))
             return 0
         if args.op == "add":
-            body = dict(_check_body(args), kind=args.kind, target=os.path.expanduser(args.target) if args.kind in ("file", "mount", "content", "nonempty") else args.target)
+            body = dict(_check_body(args), kind=args.kind, target=os.path.expanduser(args.target) if args.kind in PATH_KINDS else args.target)
             c = hub.call("/agent/checks", body)["check"]
             print("check #%d: %s %s%s" % (c["id"], c["kind"], c["target"], " -> notifies %s" % c["notify"] if c.get("notify") else ""))
             return 0
@@ -1828,10 +2023,41 @@ def main(argv: Optional[List[str]] = None) -> int:
         s.add_argument("--with-log", action="store_true", help="include related avm task log tails in the alert")
         s.add_argument("--cooldown", help="minimum time between alerts, e.g. 30m (default 30m)")
         s.add_argument("--daily-cap", type=int, help="alerts per rolling 24 h at most (default 6)")
-    s = cp.add_parser("add"); s.add_argument("kind", choices=("process", "file", "tcp", "mount", "content", "marker", "nonempty", "unit", "job", "memory"))
+        s.add_argument("--service", help="make it a probe of this service (none: stand alone again)")
+        s.add_argument("--optional", dest="optional_probe", action="store_const", const=True, default=None, help="as a probe: failing only degrades its service")
+        s.add_argument("--required", dest="optional_probe", action="store_const", const=False, help="as a probe: failing makes its service down (default)")
+    s = cp.add_parser("add"); s.add_argument("kind", choices=CHECK_KINDS)
     s.add_argument("target"); check_opts(s)
     s = cp.add_parser("set"); s.add_argument("id", type=int); s.add_argument("--target"); s.add_argument("--no-log", action="store_true"); check_opts(s)
     s = cp.add_parser("rm"); s.add_argument("what", nargs="+", help="ID, or KIND TARGET")
+
+    p = sub.add_parser("service", help="this host's services (groups of probes, one state, one alert): list / show / add / set / mute / rm")
+    vp = p.add_subparsers(dest="op", required=True)
+    s = vp.add_parser("list"); s.add_argument("--json", action="store_true")
+    s = vp.add_parser("show"); s.add_argument("name"); s.add_argument("--json", action="store_true")
+
+    def service_opts(s: argparse.ArgumentParser) -> None:
+        s.add_argument("--title"); s.add_argument("--desc"); s.add_argument("--url", help="where people reach it")
+        s.add_argument("--link", action="append", metavar="LABEL=URL", help="repo, docs, admin page (repeat)")
+        s.add_argument("--category", help="a heading on the Services page, e.g. public, internal, system")
+        for kind in ("unit", "tcp", "http"):
+            s.add_argument("--" + kind, action="append", metavar="TARGET", help="add a %s probe (repeat)" % kind)
+        s.add_argument("--probe", action="append", nargs=2, metavar=("KIND", "TARGET"), help="add a probe of any check kind (repeat)")
+        s.add_argument("--optional", action="append", nargs=2, metavar=("KIND", "TARGET"), help="add a probe that only degrades the service (repeat)")
+        s.add_argument("--adopt", metavar="ID,ID", help="existing checks that become its probes")
+        s.add_argument("--adopt-optional", metavar="ID,ID", help="... as optional probes")
+        s.add_argument("--notify", choices=("self", "new", "none"), help="who is prompted when it leaves ok")
+        s.add_argument("--cwd", help="working dir for a --notify new session")
+        s.add_argument("--with-log", action="store_true", help="include related avm task log tails in the alert")
+        s.add_argument("--cooldown", help="minimum time between alerts, e.g. 30m (default 30m)")
+        s.add_argument("--daily-cap", type=int, help="alerts per rolling 24 h at most (default 6)")
+        s.add_argument("--grace", help="how long it must stay not-ok before the alert goes out, e.g. 45s (default) or 0")
+    s = vp.add_parser("add"); s.add_argument("name"); service_opts(s)
+    s = vp.add_parser("set"); s.add_argument("name"); service_opts(s); s.add_argument("--name", dest="new_name", help="rename it")
+    s.add_argument("--drop", metavar="ID,ID", help="probes that become standalone checks again"); s.add_argument("--no-log", action="store_true")
+    s = vp.add_parser("mute"); s.add_argument("name"); s.add_argument("duration", help="e.g. 30m (4h at most)"); s.add_argument("note", nargs="?")
+    s = vp.add_parser("unmute"); s.add_argument("name")
+    s = vp.add_parser("rm"); s.add_argument("name"); s.add_argument("--delete-probes", action="store_true")
 
     sub.add_parser("box", help="filebox: send and fetch files through AVALON (see: avm box --help)")
     p = sub.add_parser("queue", help="this host's resource queue: status / drain / resume")
@@ -1855,7 +2081,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         return cmd_queue(args, load_config(required=False))
     hub = Hub(load_config(required=args.cmd != "run"))   # avm run works without a hub (untracked): the command always runs
     try:
-        return {"run": cmd_run, "watch": cmd_watch, "task": cmd_task, "results": cmd_results, "agent": cmd_agent, "check": cmd_check}[args.cmd](args, hub)
+        return {"run": cmd_run, "watch": cmd_watch, "task": cmd_task, "results": cmd_results, "agent": cmd_agent, "check": cmd_check,
+                "service": cmd_service}[args.cmd](args, hub)
     except urllib.error.HTTPError as e:
         sys.stderr.write("avm: hub rejected the request: HTTP %s %s\n" % (e.code, e.read().decode(errors="replace")[:200]))
         return 1

@@ -21,7 +21,13 @@ Configuration (env vars override the config file; file is KEY=VALUE lines):
     AVM_WATCH_MARKERS   comma list of globs that must match NOTHING (e.g. a queue's *.failed marker files);
                         `glob::regex` instead counts only files whose content matches the regex as failures
                         (e.g. ~/markers/*.done::rc=(?!0\b)|oom_kill=(?!0\b)); no commas inside the regex
-    AVM_WATCH_UNITS     comma list of systemd units to show the state of: [system:|user:|user@NAME:]name-or-glob
+    AVM_WATCH_UNITS     comma list of systemd units that must be ACTIVE: [system:|user:|user@NAME:]name-or-glob
+                        (a stopped, restarting or unknown unit fails, not only a failed one). Add ::idle to an
+                        entry for a unit that may rest between runs (a oneshot): then only "failed" fails
+    AVM_WATCH_HTTP      comma list of URLs that must answer: URL[::EXPECT[::TEXT]]. EXPECT is a status code, a
+                        class (2xx) or a range (200-399, the default); several with | (200|401). TEXT must appear
+                        in the first 64 KiB of the body. GET, no redirects followed, fetched every 30 s at most.
+                        e.g. http://127.0.0.1:8002/healthz::200::"ok"   https://example.org/admin::302
     AVM_WATCH_JOBS      like AVM_WATCH_UNITS, but an active match means "a job is running" - the hub uses it
                         for its GPU-stall rule (job active but GPU idle)
     AVM_MEM_AVAILABLE_WARN_GB  amber chip when MemAvailable drops below this many GB
@@ -97,7 +103,7 @@ except ImportError:  # pragma: no cover
     sys.stderr.write("psutil is required: pip install psutil\n")
     sys.exit(2)
 
-AGENT_VERSION = "1.19.0"
+AGENT_VERSION = "1.20.0"
 IS_WINDOWS = sys.platform.startswith("win")
 IS_LINUX = sys.platform.startswith("linux")
 IS_MAC = sys.platform == "darwin"
@@ -123,6 +129,7 @@ DEFAULTS = {
     "AVM_WATCH_NONEMPTY": "",
     "AVM_WATCH_UNITS": "",
     "AVM_WATCH_JOBS": "",
+    "AVM_WATCH_HTTP": "",
     "AVM_MEM_AVAILABLE_WARN_GB": "",
     "AVM_LHM_URL": "",
     "AVM_BACKUP_STATUS": "",
@@ -958,11 +965,162 @@ def collect_checks(cfg: Dict[str, str]) -> List[Dict[str, Any]]:
                            "detail": "open (%.0f ms)" % ((time.monotonic() - t0) * 1000), "value": round((time.monotonic() - t0) * 1000, 1)})
         except (OSError, ValueError) as e:
             checks.append({"name": item, "kind": "tcp", "ok": False, "detail": str(e)[:80], "key": "AVM_WATCH_TCP", "src": item})
+    checks += _http_checks(_csv(cfg.get("AVM_WATCH_HTTP", "")))
     return checks
 
 
+# ------------------------------------------------------------- http probes
+HTTP_PROBE_EVERY = 30.0     # a URL is fetched at most this often; reports in between repeat the last result
+HTTP_PROBE_TIMEOUT = 4.0
+HTTP_PROBE_BODY = 65536     # bytes of the body read for a TEXT match
+_HTTP_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A probe reports the answer of the URL itself: a 302 to a login page is a result (expect it with ::302)."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):   # noqa: D102
+        return None
+
+
+def parse_http_probe(item: str) -> Tuple[str, List[Tuple[int, int]], str]:
+    """"URL[::EXPECT[::TEXT]]" -> (url, [(low, high) status ranges], text). Raises ValueError with what is wrong.
+    The first "::" after the host starts the options, so an IPv6 literal ([::1]) stays part of the URL."""
+    start = item.find("]") + 1 if "://[" in item else 0
+    cut = item.find("::", start)
+    url, rest = (item, "") if cut < 0 else (item[:cut], item[cut + 2:])
+    expect, _, text = rest.partition("::")
+    if not re.match(r"^https?://[^/\s]+", url, re.I):
+        raise ValueError("not an http(s) URL")
+    ranges: List[Tuple[int, int]] = []
+    for part in (expect.strip() or "200-399").split("|"):
+        part = part.strip().lower()
+        m = re.match(r"^([1-5])xx$", part)
+        if m:
+            ranges.append((int(m.group(1)) * 100, int(m.group(1)) * 100 + 99))
+            continue
+        m = re.match(r"^(\d{3})(?:-(\d{3}))?$", part)
+        if not m:
+            raise ValueError("bad status %r (use 200, 2xx, 200-399 or 200|401)" % part)
+        ranges.append((int(m.group(1)), int(m.group(2) or m.group(1))))
+    return url, ranges, text
+
+
+def _http_probe(item: str) -> Dict[str, Any]:
+    """One GET. The result carries the status, how long it took and whether TEXT was found - never the body."""
+    out: Dict[str, Any] = {"name": item[:60], "kind": "http", "ok": False, "key": "AVM_WATCH_HTTP", "src": item}
+    try:
+        url, ranges, text = parse_http_probe(item)
+    except ValueError as e:
+        return dict(out, detail="bad entry: %s" % e)
+    out["name"] = re.sub(r"^https?://", "", url, flags=re.I)[:60]
+    want = "|".join("%d" % a if a == b else "%d-%d" % (a, b) for a, b in ranges)
+    opener = urllib.request.build_opener(_NoRedirect)
+    req = urllib.request.Request(url, method="GET", headers={"User-Agent": "avalon-agent/" + AGENT_VERSION, "Accept": "*/*"})
+    t0 = time.monotonic()
+    body = b""
+    try:
+        try:
+            with opener.open(req, timeout=HTTP_PROBE_TIMEOUT) as r:
+                status = int(r.status)
+                if text:
+                    body = r.read(HTTP_PROBE_BODY)
+        except urllib.error.HTTPError as e:   # any status urllib calls an error (3xx without a follow, 4xx, 5xx)
+            status = int(e.code)
+            if text:
+                try:
+                    body = e.read(HTTP_PROBE_BODY)
+                except (OSError, ValueError):
+                    body = b""
+    except Exception as e:   # refused, timed out, DNS, TLS, a broken reply: the probe failed, the agent goes on
+        reason = getattr(e, "reason", None) or e
+        return dict(out, detail=("no answer: %s" % reason)[:120], meta={"url": url})
+    ms = (time.monotonic() - t0) * 1000
+    ok = any(a <= status <= b for a, b in ranges)
+    detail = "%d in %.0f ms" % (status, ms) + ("" if ok else " (expected %s)" % want)
+    if ok and text and text.encode("utf-8") not in body:
+        ok, detail = False, "%d in %.0f ms, but the expected text is not in the reply" % (status, ms)
+    return dict(out, ok=ok, detail=detail, value=round(ms, 1), meta={"url": url, "status": status, "ms": round(ms, 1)})
+
+
+_HTTP_BUSY: Dict[str, float] = {}     # probes in flight -> when they were started
+_HTTP_LOCK = threading.Lock()
+HTTP_PROBE_WAIT = 5.0       # the most one report waits for its http probes; a slower one lands in a later report
+
+
+def _http_checks(items: List[str], now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Results of the http probes. The ones that are due run side by side in their own threads and the report waits
+    HTTP_PROBE_WAIT for them at most: a URL that hangs (a dead resolver, a black-holed route) never holds the host's
+    report up for longer, it shows its last result - or "no answer yet" - until its own fetch ends."""
+    items = list(dict.fromkeys(items))[:32]
+    if not items:
+        with _HTTP_LOCK:
+            _HTTP_CACHE.clear()
+        return []
+    now = time.monotonic() if now is None else now
+
+    def run(item: str) -> None:
+        try:
+            res = _http_probe(item)
+        except Exception as e:   # never let one probe take the others down
+            res = {"name": item[:60], "kind": "http", "ok": False, "key": "AVM_WATCH_HTTP", "src": item, "detail": ("probe error: %s" % e)[:120]}
+        with _HTTP_LOCK:
+            _HTTP_CACHE[item] = (now, res)
+            _HTTP_BUSY.pop(item, None)
+
+    threads = []
+    with _HTTP_LOCK:
+        for gone in [k for k in _HTTP_CACHE if k not in items]:
+            del _HTTP_CACHE[gone]
+        for item in items:
+            if item in _HTTP_BUSY or (item in _HTTP_CACHE and now - _HTTP_CACHE[item][0] < HTTP_PROBE_EVERY):
+                continue
+            _HTTP_BUSY[item] = now
+            threads.append(threading.Thread(target=run, args=(item,), daemon=True, name="http-probe"))
+    for t in threads:
+        t.start()
+    deadline = time.monotonic() + HTTP_PROBE_WAIT
+    for t in threads:
+        t.join(max(0.0, deadline - time.monotonic()))
+    out = []
+    with _HTTP_LOCK:
+        for item in items:
+            if item in _HTTP_BUSY and (item not in _HTTP_CACHE or now - _HTTP_CACHE[item][0] >= 2 * HTTP_PROBE_EVERY):
+                # still fetching, and nothing recent to show: that is a failure to answer
+                out.append({"name": item[:60], "kind": "http", "ok": False, "key": "AVM_WATCH_HTTP", "src": item,
+                            "detail": "no answer yet (still waiting after %.0f s)" % max(HTTP_PROBE_WAIT, now - _HTTP_BUSY[item])})
+            elif item in _HTTP_CACHE:
+                out.append(dict(_HTTP_CACHE[item][1]))
+    return out
+
+
+_SYSTEMD_UNIX_TS: Optional[bool] = None   # does this systemctl know --timestamp=unix (systemd 247+)? found out once
+UNIT_PROPS = "LoadState,ActiveState,SubState,UnitFileState,NRestarts,MemoryCurrent,ActiveEnterTimestamp"
+
+
+def _unit_show(base: List[str], unit: str) -> Optional[Dict[str, str]]:
+    """`systemctl show` of one unit as a dict (one process for everything the check and the Services page need)."""
+    global _SYSTEMD_UNIX_TS
+    cmd = base + ["show", "-p", UNIT_PROPS]
+    out = None
+    if _SYSTEMD_UNIX_TS is not False:
+        out = _run(cmd + ["--timestamp=unix", unit], timeout=5)
+        if out is not None:
+            _SYSTEMD_UNIX_TS = True
+    if out is None:
+        out = _run(cmd + [unit], timeout=5)
+        if out is not None and _SYSTEMD_UNIX_TS is None:
+            _SYSTEMD_UNIX_TS = False   # it answers without the flag: an older systemd (no bus at all decides nothing)
+    if out is None:
+        return None
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
 def _systemd_check(item: str, kind: str) -> Dict[str, Any]:
-    """State of systemd unit(s): item = "[system:|user:|user@NAME:]name-or-glob"."""
+    """State of systemd unit(s): item = "[system:|user:|user@NAME:]name-or-glob[::idle]".
+    A unit check (kind "unit") passes only while the unit is ACTIVE: stopped, restarting, failed or not there at all
+    fails it. "::idle" is for units that rest between runs (a oneshot a timer starts): only "failed" fails those.
+    A job check (kind "job") never fails; its value says whether a job is running."""
+    item, idle = (item[:-6], True) if item.endswith("::idle") else (item, False)
     scope, _, pattern = item.rpartition(":")
     if not pattern:
         scope, pattern = "", item
@@ -977,10 +1135,43 @@ def _systemd_check(item: str, kind: str) -> Dict[str, Any]:
         base += ["--user", "-M", scope[5:] + "@"]
     else:
         return {"name": pattern, "kind": kind, "ok": False, "detail": "bad scope %r" % scope}
-    name = pattern
+    level = "info" if kind == "job" else ""
+    strict = kind == "unit" and not idle
+    if not any(ch in pattern for ch in "*?["):
+        p = _unit_show(base, pattern)
+        if p is None:
+            return {"name": pattern, "kind": kind, "ok": False, "detail": "systemctl unavailable"}
+        state, sub, load = p.get("ActiveState", ""), p.get("SubState", ""), p.get("LoadState", "")
+        enabled = p.get("UnitFileState", "")
+        meta: Dict[str, Any] = {"scope": scope, "active": state, "sub": sub}
+        if enabled:
+            meta["enabled"] = enabled
+        m = re.match(r"^@?(\d+)$", p.get("ActiveEnterTimestamp", ""))
+        if m and int(m.group(1)) > 0 and state == "active":
+            meta["since"] = int(m.group(1))
+        for prop, name in (("NRestarts", "restarts"), ("MemoryCurrent", "memory")):
+            if p.get(prop, "").isdigit() and int(p[prop]) < 2 ** 62:   # "[not set]" / UINT64_MAX: not accounted
+                meta[name] = int(p[prop])
+        running = state == "active" or (state == "activating" and sub != "auto-restart")
+        if load == "not-found":
+            ok, detail = kind == "job", "not found: no such unit in the %s scope" % scope   # a typo never passes
+        elif state == "failed":
+            ok, detail = False, "FAILED: " + pattern
+        elif running:
+            ok = True
+            detail = "active: " + pattern.replace(".scope", "").replace(".service", "") if state == "active" else "starting"
+            bits = ([sub] if sub and state == "active" and sub not in ("running",) else []) + \
+                   (["up %s" % _fmt_age(time.time() - meta["since"])] if meta.get("since") else []) + \
+                   (["%d restart%s" % (meta["restarts"], "" if meta["restarts"] == 1 else "s")] if meta.get("restarts") else [])
+            if bits:
+                detail += " (%s)" % ", ".join(bits)
+        else:   # inactive, deactivating, or caught between restarts
+            what = "restarting (auto-restart)" if sub == "auto-restart" else (state or "inactive")
+            ok, detail = not strict, what + (" (%s)" % enabled if enabled else "")
+        return {"name": pattern, "kind": kind, "ok": ok, "value": 1.0 if running else 0.0, "detail": detail, "level": level, "meta": meta}
     out = _run(base + ["list-units", "--all", "--state=active,failed,activating", pattern], timeout=5)
     if out is None:
-        return {"name": name, "kind": kind, "ok": False, "detail": "systemctl unavailable"}
+        return {"name": pattern, "kind": kind, "ok": False, "detail": "systemctl unavailable"}
     active, failed = [], []
     for line in out.splitlines():
         cols = line.split()
@@ -988,18 +1179,14 @@ def _systemd_check(item: str, kind: str) -> Dict[str, Any]:
             continue
         unit, state = cols[0], cols[2]
         (failed if state == "failed" else active).append(unit)
-    enabled = ""
-    if not any(ch in pattern for ch in "*?["):
-        en = _run(base + ["is-enabled", pattern], timeout=5)
-        enabled = (en or "").strip().splitlines()[0] if (en or "").strip() else ""
     if failed:
         detail = "FAILED: " + ", ".join(failed[:3])
     elif active:
         detail = "active: " + ", ".join(u.replace(".scope", "").replace(".service", "") for u in active[:3]) + (" ..." if len(active) > 3 else "")
     else:
-        detail = "inactive" + (" (%s)" % enabled if enabled else "")
-    return {"name": name, "kind": kind, "ok": not failed, "value": float(len(active)), "detail": detail,
-            "level": "info" if kind == "job" else ""}
+        detail = "inactive: nothing matches" if strict else "inactive"
+    return {"name": pattern, "kind": kind, "ok": not failed and (bool(active) or not strict), "value": float(len(active)),
+            "detail": detail, "level": level, "meta": {"scope": scope, "matched": len(active) + len(failed)}}
 
 
 # ------------------------------------------------------------- claude code
@@ -2262,7 +2449,7 @@ def push(cfg: Dict[str, str], sample: Dict[str, Any], timeout: float = 10.0) -> 
 
 REMOTE_KEYS = (
     "AVM_WATCH_PROCESSES", "AVM_WATCH_FILES", "AVM_WATCH_TCP", "AVM_WATCH_MOUNTS", "AVM_WATCH_CONTENT",
-    "AVM_WATCH_MARKERS", "AVM_WATCH_NONEMPTY", "AVM_WATCH_UNITS", "AVM_WATCH_JOBS",
+    "AVM_WATCH_MARKERS", "AVM_WATCH_NONEMPTY", "AVM_WATCH_UNITS", "AVM_WATCH_JOBS", "AVM_WATCH_HTTP",
     "AVM_MEM_AVAILABLE_WARN_GB", "AVM_PROCESSES", "AVM_TAGS",
 )
 

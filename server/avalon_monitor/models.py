@@ -128,6 +128,8 @@ class Check(BaseModel):
     level: str = ""                 # "" (failure is red) | "warning" (amber) | "info" (never alerts)
     key: Optional[str] = None       # agent 1.7+: the AVM_WATCH_* setting and entry this result came from,
     src: Optional[str] = None       # so the hub can pair it with its check row (older agents: matched by kind+name)
+    meta: Optional[dict] = None     # agent 1.20+: facts about the target (a unit's state, start time, restarts, memory;
+                                    # an http probe's status and time) - numbers and states, never file or page text
 
 
 class Sample(BaseModel):

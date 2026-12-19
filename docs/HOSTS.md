@@ -81,8 +81,9 @@ AVM_WATCH_MARKERS=/home/<user>/job_markers/*.done::rc=(?!0\b)|oom_kill=(?!0\b)
 AVM_MEM_AVAILABLE_WARN_GB=8
 # the datasets live on a removable volume
 AVM_WATCH_MOUNTS=/run/media/<user>/Data
-# the retired queue runner: shows "train-queue: inactive" (grey); red only if the unit is failed
-AVM_WATCH_UNITS=user:train-queue.service
+# the retired queue runner: ::idle = it may rest ("train-queue: inactive", grey); red only if the unit is failed.
+# Without ::idle a unit check passes only while the unit is ACTIVE (1.20)
+AVM_WATCH_UNITS=user:train-queue.service::idle
 ```
 
 Notes:

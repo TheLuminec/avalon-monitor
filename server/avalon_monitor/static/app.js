@@ -1,14 +1,16 @@
 // Avalon Monitor dashboard - shell, router, fleet and host views. Zero-build ES modules.
-import { TimeChart, drawSparkline } from "./charts.js?v=1.19.0";
+import { TimeChart, drawSparkline } from "./charts.js?v=1.20.0";
 import { $, h, esc, cssVar, fmt, ICON, levelFor, osLabel, state, api, post, toast, on, emit, RANGE_ORDER, RANGE_SEC,
          loadPrefs, savePrefs, hostLayout, setHostLayout, makeSortable, navigate, commitWarnPct, backupHealth, diskFree,
-         canChange, roTip, guard, MODE_RANK } from "./core.js?v=1.19.0";
-import { renderResearch } from "./research.js?v=1.19.0";
-import { renderTasks, renderAgents, renderAlerts, computeAlerts, loadTasks, loadJobs, loadTracked, taskAlerting, ackTasks } from "./views.js?v=1.19.0";
+         canChange, roTip, guard, MODE_RANK } from "./core.js?v=1.20.0";
+import { renderResearch } from "./research.js?v=1.20.0";
+import { renderServices, loadServices, serviceProblems, shownState } from "./services.js?v=1.20.0";
+import { renderTasks, renderAgents, renderAlerts, computeAlerts, loadTasks, loadJobs, loadTracked, taskAlerting, ackTasks } from "./views.js?v=1.20.0";
 
 // ------------------------------------------------------------------ shell
 const NAV = [
   { id: "fleet", hash: "#/", label: "Fleet", icon: ICON.fleet },
+  { id: "services", hash: "#/services", label: "Services", icon: ICON.services },
   { id: "tasks", hash: "#/tasks", label: "Tasks", icon: ICON.tasks },
   { id: "agents", hash: "#/agents", label: "Agents", icon: ICON.agents },
   { id: "research", hash: "#/research", label: "Research", icon: ICON.research },
@@ -25,7 +27,8 @@ function renderNav() {
   const runningJobs = [...state.jobs.values()].filter((j) => j.status === "running" || j.status === "queued").length;
   const alerts = computeAlerts();
   const crit = alerts.filter((a) => a.level === "crit").length;
-  const badge = { fleet: offline ? [offline, "hot"] : null, tasks: badTasks ? [badTasks, "hot"] : runningTasks ? [runningTasks, ""] : null,
+  const svcBad = serviceProblems(), svcDown = svcBad.filter((s) => shownState(s) === "down").length;
+  const badge = { fleet: offline ? [offline, "hot"] : null, services: svcBad.length ? [svcBad.length, svcDown ? "hot" : "warm"] : null, tasks: badTasks ? [badTasks, "hot"] : runningTasks ? [runningTasks, ""] : null,
                   agents: runningJobs ? [runningJobs, ""] : null, alerts: alerts.length ? [alerts.length, crit ? "hot" : "warm"] : null };
   for (const n of NAV) {
     const a = h("a", { href: n.hash, class: cur === n.id ? "active" : "", html: n.icon + esc(n.label) });
@@ -38,12 +41,13 @@ function renderNav() {
 function currentSection() {
   const hsh = location.hash;
   if (hsh.startsWith("#/tasks")) return "tasks";
+  if (hsh.startsWith("#/services")) return "services";
   if (hsh.startsWith("#/agents")) return "agents";
   if (hsh.startsWith("#/alerts")) return "alerts";
   if (hsh.startsWith("#/research")) return "research";
   return "fleet";
 }
-document.addEventListener("avm-badges", renderNav);
+document.addEventListener("avm-badges", () => { renderNav(); renderFleetStats(); });
 
 function renderTopbar() {
   const seg = $("#range-seg"); seg.innerHTML = "";
@@ -173,7 +177,15 @@ function updateCard(card, host) {
   if (host.claude?.running_job) foot.append(kv(ICON.agents.replace("<svg", '<svg width="13" height="13"'), host.claude.running_job.title, "claude is working on this"));
 
   const checks = $('[data-f="checks"]', card); checks.innerHTML = "";
+  // one chip per service; the checks that are its probes are not listed again
+  for (const v of host.services || []) {
+    const st = host.status === "online" ? v.state : "unknown";
+    checks.append(h("span", { class: "chip svc-chip " + ({ ok: "ok", degraded: "warn", down: "bad" }[st] || ""), title: `service ${v.name}: ${st}${v.detail && st !== "ok" ? " - " + v.detail : ""}`,
+      onclick: (e) => { e.stopPropagation(); navigate(`#/services/${v.id}`); }, html: (st === "ok" ? ICON.ok : st === "unknown" ? "" : ICON.bad).replace("<svg", '<svg width="11" height="11"') + esc(v.title || v.name) }));
+  }
+  const probes = new Set(host.service_probes || []);
   for (const c of s.checks || []) {
+    if (c.key && probes.has(`${c.key}|${c.src}`)) continue;
     if (c.kind === "content" && c.ok) { checks.append(h("span", { class: "chip", title: `${c.name} · updated ${fmt.ago(c.value)}` }, h("b", {}, c.name + ": "), c.detail)); continue; }
     if (c.kind === "job") {
       if ((c.value || 0) > 0) checks.append(h("span", { class: "chip", title: c.detail || "" }, h("b", {}, "job: "), c.detail.replace(/^active: /, "")));
@@ -374,9 +386,15 @@ function checkForm(cl, c, submit, cancel) {
   const alertMode = guard(h("select", { title: "permission mode of the alert prompt; held, not lowered, if the host's agent allows less" },
     ...Object.keys(MODE_RANK).map((m) => h("option", { value: m }, m))));
   alertMode.value = c?.alert_mode || "plan";
+  // Service: the check becomes a probe of it (one state and one alert for the group; see the Services page)
+  const svc = h("select", { title: "make it a probe of a service: the service alerts, once, for all of its failing probes" },
+    h("option", { value: "none" }, "no service"), ...(cl.services || []).map((v) => h("option", { value: String(v.id) }, v.title || v.name)));
+  svc.value = c?.service_id ? String(c.service_id) : "none";
+  const optional = h("input", { type: "checkbox" }); optional.checked = !!c?.optional;
   const go = async () => {
     const body = { target: target.value.trim(), label: label.value.trim(), notify: resp.value, notify_cwd: cwd.value.trim(), notify_log: withLog.checked,
       cooldown_min: Number(cooldown.value) || 30, daily_cap: Number(cap.value) || 6, alert_mode: alertMode.value };
+    if ((cl.services || []).length) { body.service = svc.value; body.optional = svc.value !== "none" && optional.checked; }
     if (alertMode.value === "full" && c?.alert_mode !== "full") {
       if (!confirm("Alerts from this check will run with FULL ACCESS (no permission prompts) when the host allows it. Continue?")) return;
     }
@@ -392,7 +410,10 @@ function checkForm(cl, c, submit, cancel) {
     h("div", { class: "row2" }, h("label", {}, "expires ", ttl), h("label", {}, "responder ", resp), cwd,
       h("label", { title: "add related avm task log tails to the alert prompt (leave off for data-use-agreement data)" }, withLog, " with log tails"),
       h("label", {}, "cooldown ", cooldown, " min"), h("label", { title: "alerts per rolling 24 h at most" }, "cap ", cap, " per 24 h"),
-      h("label", {}, "Alert mode ", alertMode), h("span", { class: "spacer" }),
+      h("label", {}, "Alert mode ", alertMode),
+      (cl.services || []).length ? h("label", {}, "service ", svc) : null,
+      (cl.services || []).length ? h("label", { title: "as a probe: failing only degrades the service" }, optional, " optional") : null,
+      h("span", { class: "spacer" }),
       cancel ? h("button", { class: "btn small", onclick: cancel }, "Cancel") : null,
       guard(h("button", { class: "btn small primary", onclick: go }, c ? "Save" : "Add check"))));
 }
@@ -412,10 +433,14 @@ async function renderChecksPanel(name, force = false) {
   const reload = () => renderChecksPanel(name, true);
   const patch = async (id, body) => { try { await post(`/api/v1/checklist/${id}`, body, "PATCH"); toast("Saved"); reload(); } catch (e) { toast(e.message, true); } };
   const tbody = h("tbody");
+  const showProbes = el.dataset.probes === "1";   // a service's probes are its own business: listed here only on request
+  const inServices = cl.checks.filter((c) => c.service_id).length;
   for (const c of cl.checks) {
+    if (c.service_id && !showProbes) continue;
     const r = c.result, st = c.state || (r ? (r.ok ? "ok" : "failing") : "unknown");
     const cls = st === "ok" ? "ok" : st === "failing" ? (r?.level === "warning" ? "warn" : "bad") : "";
-    const respName = !c.notify ? "—" : c.notify === "new" ? "new read-only session" : (cl.responders.find((x) => x.value === c.notify)?.label || "tracked agent (gone)");
+    const service = c.service_id ? (cl.services || []).find((v) => v.id === c.service_id) : null;
+    const respName = service ? "via its service" : !c.notify ? "—" : c.notify === "new" ? "new read-only session" : (cl.responders.find((x) => x.value === c.notify)?.label || "tracked agent (gone)");
     const alert = c.open_job ? h("a", { class: "chip warn", href: `#/agents/${encodeURIComponent(name)}?job=${c.open_job}`, title: "the responder prompt sent for this failure" }, `alert #${c.open_job}`)
       : c.pending ? h("span", { class: "chip", title: c.hold_reason ? `held: ${c.hold_reason} - it goes out on a later report if the check is still failing` : "held: the cap (alerts per rolling 24 h) is reached, it is cooling down, the target session is mid-turn, or there is nothing to prompt on this host yet - it goes out on a later report if the check is still failing" }, "alert pending") : null;
     const editTr = h("tr", { class: "check-edit", style: "display:none" });
@@ -423,9 +448,10 @@ async function renderChecksPanel(name, force = false) {
     editTr.append(h("td", { colspan: 6 }, checkForm(cl, c, (body) => patch(c.id, body), closeEdit)));
     tbody.append(h("tr", { class: "check-row" + (st === "failing" ? " failing" : "") },
       h("td", {}, h("span", { class: "chip " + cls }, st)),
-      h("td", {}, h("div", {}, h("b", {}, c.kind_label), " ", h("code", { title: c.target }, c.kind === "memory" ? `${c.target} GB` : c.target)), c.label ? h("div", { class: "muted small" }, c.label) : null),
+      h("td", {}, h("div", {}, h("b", {}, c.kind_label), " ", h("code", { title: c.target }, c.kind === "memory" ? `${c.target} GB` : c.target)), c.label ? h("div", { class: "muted small" }, c.label) : null,
+        service ? h("a", { class: "chip svc-chip", href: `#/services/${service.id}`, title: "a probe of this service: the service alerts, once, for all of its failing probes" }, h("b", {}, c.optional ? "optional probe of " : "probe of "), service.title || service.name) : null),
       h("td", {}, h("div", { class: "muted" }, (r?.detail ?? c.detail ?? "") || "—"), c.since ? h("div", { class: "small muted" }, `${st} for ${fmt.dur(now - c.since)}`) : null),
-      h("td", {}, h("div", {}, respName), c.notify ? h("div", { class: "small muted" }, `cooldown ${c.cooldown_min} min · ≤${c.daily_cap} per 24 h${c.notify_log ? " · with logs" : ""}${c.alert_mode && c.alert_mode !== "plan" ? ` · ${c.alert_mode} mode` : ""}`) : null, alert),
+      h("td", {}, h("div", {}, respName), c.notify && !service ? h("div", { class: "small muted" }, `cooldown ${c.cooldown_min} min · ≤${c.daily_cap} per 24 h${c.notify_log ? " · with logs" : ""}${c.alert_mode && c.alert_mode !== "plan" ? ` · ${c.alert_mode} mode` : ""}`) : null, alert),
       h("td", { class: "small muted" }, c.expires ? `expires in ${fmt.dur(c.expires - now)}` : "", h("div", {}, c.created_by ? `added by ${c.created_by}` : "")),
       h("td", { class: "r nowrap" },
         guard(h("button", { class: "btn small", onclick: () => { const open = editTr.style.display === "none"; editTr.style.display = open ? "" : "none"; editTr.dataset.open = open ? "1" : ""; } }, "Edit")),
@@ -450,16 +476,22 @@ async function renderChecksPanel(name, force = false) {
       const body = {}; for (const i of settings.querySelectorAll("input")) body[i.dataset.key] = i.value.trim();
       try { const r = await post(`/api/v1/hosts/${encodeURIComponent(name)}/check-settings`, body, "PUT"); toast(`Saved revision ${r.rev}`); reload(); } catch (e) { toast(e.message, true); }
     } }, "Save settings")));
-  const failing = cl.checks.filter((c) => c.state === "failing").length;
+  const alone = cl.checks.filter((c) => !c.service_id);
+  const failing = alone.filter((c) => c.state === "failing").length;
+  const svcLine = (cl.services || []).length ? h("div", { class: "checks-services" }, h("span", { class: "muted small" }, "Services: "),
+    ...cl.services.map((v) => { const st = state.hosts.get(name)?.status === "online" ? v.state : "unknown"; const n = cl.checks.filter((c) => c.service_id === v.id);
+      return h("a", { class: "chip svc-chip " + ({ ok: "ok", degraded: "warn", down: "bad" }[st] || ""), href: `#/services/${v.id}`, title: `${st} - ${n.filter((c) => c.state === "ok").length} of ${n.length} probes ok; open it on the Services page` }, h("b", {}, v.title || v.name), ` ${st}`); }),
+    h("button", { class: "btn small", onclick: () => { el.dataset.probes = showProbes ? "" : "1"; reload(); } }, showProbes ? "Hide their probes" : `Show their ${inServices} probes`)) : null;
   const settingsOpen = !!el.querySelector(".check-settings-wrap")?.open;   // the panel re-renders on every report: keep it open
   el.replaceChildren(...[
-    h("h3", {}, "Checks", h("span", { class: "muted head-note" }, `${cl.checks.length} configured${failing ? ` · ${failing} failing` : ""}${status ? " · " + status : ""}`),
+    h("h3", {}, "Checks", h("span", { class: "muted head-note" }, `${alone.length} standing alone${failing ? ` · ${failing} failing` : ""}${inServices ? ` · ${inServices} in ${cl.services.length} service${cl.services.length === 1 ? "" : "s"}` : ""}${status ? " · " + status : ""}`),
       h("span", { class: "spacer" }), guard(h("button", { class: "btn small primary", onclick: () => { addRow.style.display = ""; addRow.dataset.open = "1"; addRow.querySelector("input")?.focus(); } }, "+ Add check"))),
     !cl.can_prompt ? h("div", { class: "chip", style: "margin-bottom:8px;white-space:normal" }, "Responders can't run on this host: it has no Claude Code CLI (Claude Desktop's built-in copy only runs inside the app).") : null,
     addRow,
-    cl.checks.length || cl.other_results.length
+    svcLine,
+    tbody.children.length
       ? h("div", { class: "table-wrap" }, h("table", { class: "checks-table" }, h("thead", {}, h("tr", {}, h("th", {}, "State"), h("th", {}, "Check"), h("th", {}, "Result"), h("th", {}, "Responder"), h("th", {}, "Expiry"), h("th", {}))), tbody))
-      : h("div", { class: "muted", style: "padding:8px 0" }, "No checks on this host yet."),
+      : h("div", { class: "muted", style: "padding:8px 0" }, cl.checks.length ? "Every check on this host is a probe of a service." : "No checks on this host yet."),
     h("p", { class: "muted small check-help" }, "Agents can manage these themselves: ", h("code", {}, "avm check add file ~/run/heartbeat:600 --label \"R4 chain\" --notify self --ttl 12h"),
       ". A responder is prompted (plan mode, read-only, unless its alert mode is raised) when its check goes from ok to failing (cooldown, a cap per rolling 24 h, one open alert until the check recovers); it investigates and reports, never acts."),
     h("details", { class: "check-settings-wrap", open: settingsOpen ? "" : null }, h("summary", {}, "Host settings"), settings),
@@ -634,6 +666,8 @@ function connectWs() {
     else if (msg.type === "claude_tracked") emit("claude_tracked", msg.row);
     else if (msg.type === "check") emit("check", msg.check);
     else if (msg.type === "check_deleted") emit("check_deleted", msg);
+    else if (msg.type === "service") emit("service", msg.service);
+    else if (msg.type === "service_deleted") emit("service_deleted", msg);
     else if (msg.type === "claude_untracked") emit("claude_untracked", msg);
     else if (msg.type === "results") emit("results", msg);
     else if (msg.type === "gallery") emit("gallery", msg);
@@ -672,9 +706,13 @@ function route() {
   const hsh = location.hash || "#/";
   if (state.detail) { for (const { chart } of Object.values(state.detail.charts)) chart.destroy(); state.detail = null; }
   state.tasksView = null; state.agentsView = null; state.alertsView = null;
+  const sm = hsh.match(/^#\/services(?:\/(\d+))?$/);
+  if (sm && state.view === "services" && state.servicesView) { renderNav(); renderTopbar(); state.servicesView.setOpen(sm[1]); return; }   // opening a row: no reload
+  state.servicesView = null;
   renderNav(); renderTopbar();
   let m;
-  if ((m = hsh.match(/^#\/host\/(.+)$/))) renderDetail(decodeURIComponent(m[1]));
+  if (sm) renderServices({ open: sm[1] });
+  else if ((m = hsh.match(/^#\/host\/(.+)$/))) renderDetail(decodeURIComponent(m[1]));
   else if (hsh.startsWith("#/tasks")) { const q = new URLSearchParams(hsh.split("?")[1] || ""); renderTasks({ host: q.get("host"), status: q.get("status"), open: q.get("open") }); }
   else if ((m = hsh.match(/^#\/agents(?:\/([^?]+))?(?:\?(.*))?$/))) { const q = new URLSearchParams(m[2] || ""); renderAgents({ host: m[1] ? decodeURIComponent(m[1]) : null, job: q.get("job") }); }
   else if (hsh.startsWith("#/alerts")) renderAlerts();
@@ -694,6 +732,7 @@ async function init() {
     return;
   }
   await loadPrefs();
+  loadServices().then(() => { renderNav(); renderFleetStats(); }).catch(() => {});
   Promise.all([loadTasks(), loadJobs(), loadTracked()]).then(() => { renderNav(); renderFleetStats(); }).catch(() => {});
   renderTopbar();
   renderFleetStats();

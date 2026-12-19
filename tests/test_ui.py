@@ -146,7 +146,7 @@ def test_no_unescaped_interpolation_in_html_strings():
     test_chart_tooltip_escapes_everything_js."""
     allowed = re.compile(r"^(esc\(|x\.color$)")   # x.color: the static CHARTS definitions
     bad = []
-    for f in ("app.js", "views.js", "charts.js", "research.js"):
+    for f in ("app.js", "views.js", "charts.js", "research.js", "services.js"):
         for i, line in enumerate((STATIC / f).read_text().splitlines(), 1):
             for m in re.finditer(r"(?:innerHTML\s*=|html:)\s*(`[^`]*`)", line):
                 for expr in re.findall(r"\$\{([^}]*)\}", m.group(1)):
@@ -334,6 +334,40 @@ def test_app_js_write_controls_are_guarded():
     assert sorted(writes) == sorted(["/api/v1/hosts/${encodeURIComponent(name)}/command/${cmd}", "/api/v1/checklist/${id}",
                                      "/api/v1/checklist/${c.id}", "/api/v1/hosts/${encodeURIComponent(name)}/checklist",
                                      "/api/v1/hosts/${encodeURIComponent(name)}/check-settings"]), writes
+
+
+def test_services_js_write_controls_are_guarded():
+    """1.20, static (source-text) check for services.js: every write control of the Services page is wrapped in guard()
+    (disabled for a read-only viewer; guard itself runs with node above) or only built for someone who may change
+    things (canChange()), and the page sends no write that is not behind one of them."""
+    js = (STATIC / "services.js").read_text()
+    for mark in ('"+ Add service")', '"Detach")', 'title: "remove this probe"', '"Unmute")', '"Remove service")', 's ? "Save" : "Add service")'):
+        at = js.index(mark)
+        btn = js.rindex('h("button"', 0, at)
+        assert js[btn - 6:btn] == "guard(", mark
+    assert 'const cb = guard(h("input", { type: "checkbox" }))' in js              # a probe's optional switch
+    assert ': guard((() => { const sel = h("select", { title: "planned work' in js   # the mute menu
+    add = js.index('"Add probe")')
+    assert js.rindex("canChange() ? h(", 0, add) > js.rindex("const probes = h(", 0, add)   # the add-probe form (and adopt menu)
+    writes = re.findall(r"\bpost\(`([^`]*)`", js)
+    assert sorted(set(writes)) == sorted(["/api/v1/services/${s.id}", "/api/v1/checklist/${p.id}", "/api/v1/services/${s.id}/mute",
+                                          "/api/v1/services/${s.id}?probes=${also ? \"delete\" : \"keep\"}",
+                                          "/api/v1/hosts/${encodeURIComponent(pick.value)}/services"]), writes
+
+
+def test_services_are_in_the_sidebar_router_and_live_feed():
+    """1.20, static (source-text) check for app.js (it boots the whole app on import): the Services tab exists, its
+    route opens a row without reloading the page, live service messages reach the page, and the host card and the
+    Alerts page report a service once instead of each of its probes."""
+    app, views = (STATIC / "app.js").read_text(), (STATIC / "views.js").read_text()
+    assert '{ id: "services", hash: "#/services", label: "Services", icon: ICON.services }' in app
+    assert 'if (hsh.startsWith("#/services")) return "services";' in app
+    assert "state.servicesView.setOpen(sm[1]); return;" in app and "renderServices({ open: sm[1] })" in app
+    assert 'msg.type === "service") emit("service", msg.service)' in app and 'emit("service_deleted", msg)' in app
+    assert "if (c.key && probes.has(`${c.key}|${c.src}`)) continue;" in app          # host card: no chip per probe
+    assert "!(c.key && probes.has(`${c.key}|${c.src}`))" in views                    # Alerts: no entry per probe
+    assert "what: `service ${st}: ${v.title || v.name}`" in views
+    assert "services:" in (STATIC / "core.js").read_text().split("export const ICON")[1].split("};")[0]
 
 
 def test_disabled_controls_css():

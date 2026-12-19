@@ -128,7 +128,19 @@ hub, the dashboard and a modified hub can't raise them:
 
 `AVM_AUTO_UPDATE=false` stops self-updates on a host entirely.
 
-The hub may set only `AVM_WATCH_*`, `AVM_MEM_AVAILABLE_WARN_GB`, `AVM_PROCESSES` and `AVM_TAGS` on an agent. Responder
+**Services (1.20).** A service's alert is a check's alert with a different template: the same responder rules, the
+same modes, the same cap by the host's policy, and the text is still fixed by the hub (the service's name and URL as
+the operator or the host's own session entered them, its probes and their details, never a content probe's file
+line). What applies to a raised check applies to a raised service: only an operator can raise its alert mode, and
+with an agent token (`avm service`) nobody can change its responder, working dir or probes, move a raised check into
+a service (where it would stop alerting by itself), mute it or remove it. An agent token can mute a plan-mode service
+of its own host for 4 hours at most; the mute and who set it are in the service's history. The http probe
+(`AVM_WATCH_HTTP`) lets the hub - or `avm` on that host - make the agent send a GET to a URL, as the tcp probe lets
+it open a connection: the agent reports the status code, the time and whether an expected text was present, never the
+reply, follows no redirect, and sends no credentials. The unit probe reports a unit's state, start time, restart
+count and memory.
+
+The hub may set only `AVM_WATCH_*` (the checks, `AVM_WATCH_HTTP` included), `AVM_MEM_AVAILABLE_WARN_GB`, `AVM_PROCESSES` and `AVM_TAGS` on an agent. Responder
 alerts from checks are plan-mode prompts by default and never include a content check's file line. An operator (the
 dashboard's Checks panel, an operator-guarded route) can raise one check's *alert mode* to `acceptEdits`, `auto` or `full`
 (`full` needs `confirm_full`, as for a dashboard prompt); the agent token (`avm check add/set`) can't, and can't

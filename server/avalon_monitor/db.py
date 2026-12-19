@@ -159,8 +159,63 @@ CREATE TABLE IF NOT EXISTS host_checks (
     fire_log        TEXT,                 -- JSON list of alert times in the last 24 h (the rolling cap)
     hold_reason     TEXT,                 -- why a pending alert hasn't gone out (cap, cooldown, host policy, ...)
     alert_mode      TEXT,                 -- permission mode of its responder prompt (NULL = plan; operator-set only)
+    service_id      INTEGER,              -- the service this check is a probe of (services.id); NULL = stands alone
+    optional        INTEGER NOT NULL DEFAULT 0,   -- as a probe: failing makes its service degraded, not down
+    meta            TEXT,                 -- JSON: what the last result said about the target (a unit's start time and
+                                          -- restart count), kept to notice a restart between two reports
     UNIQUE(host_id, key, target)
 );
+
+-- Services: the things a host runs, each one named group of probes (host_checks rows with service_id) with ONE state
+-- (ok | degraded | down | unknown), one row on the Services page and one alert that lists every failing probe.
+-- The responder columns mean what they mean on a check; a probe's own responder is not used while it is in a service.
+CREATE TABLE IF NOT EXISTS services (
+    id              INTEGER PRIMARY KEY,
+    host_id         INTEGER NOT NULL REFERENCES hosts(id) ON DELETE CASCADE,
+    name            TEXT NOT NULL,        -- short id, e.g. qslicer
+    title           TEXT,
+    description     TEXT,
+    url             TEXT,                 -- where people reach it
+    links           TEXT,                 -- JSON list of label + url pairs (repo, docs, admin page)
+    category        TEXT,                 -- a heading on the Services page (public, internal, system, ...)
+    owner           TEXT,                 -- tracked-session key of the session that added it (avm service add)
+    created         REAL NOT NULL,
+    created_by      TEXT,
+    notify          TEXT,
+    notify_cwd      TEXT,
+    notify_log      INTEGER NOT NULL DEFAULT 0,
+    cooldown_min    REAL NOT NULL DEFAULT 30,
+    daily_cap       INTEGER NOT NULL DEFAULT 6,
+    alert_mode      TEXT,
+    grace_sec       REAL NOT NULL DEFAULT 45,     -- how long it must stay not-ok before the alert goes out: a restart
+                                                  -- blip never alerts, and the alert lists every probe that failed
+    muted_until     REAL,                 -- planned work: no alert before this time (it goes out after, if still failing)
+    state           TEXT,                 -- ok | degraded | down | unknown
+    known_state     TEXT,                 -- last ok | degraded | down
+    since           REAL,                 -- when the last known state began
+    bad_since       REAL,                 -- when it left ok (the grace period counts from here; NULL while ok)
+    last_ok         REAL,
+    detail          TEXT,                 -- the failing probes, in a line
+    last_fired      REAL,
+    fires_n         INTEGER NOT NULL DEFAULT 0,
+    open_job        INTEGER,
+    pending         INTEGER NOT NULL DEFAULT 0,
+    fire_log        TEXT,
+    hold_reason     TEXT,
+    UNIQUE(host_id, name)
+);
+
+-- What happened to a service: state changes, restarts of its units, alerts sent, mutes. Uptime is worked out from the
+-- state rows.
+CREATE TABLE IF NOT EXISTS service_events (
+    id              INTEGER PRIMARY KEY,
+    service_id      INTEGER NOT NULL REFERENCES services(id) ON DELETE CASCADE,
+    ts              REAL NOT NULL,
+    kind            TEXT NOT NULL,        -- state | restart | alert | mute | note
+    state           TEXT,                 -- for kind=state: the state it went to
+    detail          TEXT
+);
+CREATE INDEX IF NOT EXISTS service_events_svc ON service_events(service_id, ts);
 
 -- Claude Code sessions the user chose to track on the Agents page. Kept when the session stops or its host goes
 -- offline, so it can still be seen and restarted. key = the background agent's id from `claude agents`
@@ -370,9 +425,11 @@ class Database:
                                   # respawn_key: an offline background session to respawn first (headless resume if that fails)
                 self._conn.execute(f"ALTER TABLE claude_jobs ADD COLUMN {col} {ddl}")
         cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(host_checks)")}
-        for col, ddl in (("known_state", "TEXT"), ("fire_log", "TEXT"), ("hold_reason", "TEXT"), ("alert_mode", "TEXT")):
+        for col, ddl in (("known_state", "TEXT"), ("fire_log", "TEXT"), ("hold_reason", "TEXT"), ("alert_mode", "TEXT"),
+                         ("service_id", "INTEGER"), ("optional", "INTEGER NOT NULL DEFAULT 0"), ("meta", "TEXT")):
             if col not in cols:   # known_state: last ok/failing across unknown gaps; fire_log: rolling 24 h alert cap;
-                                  # hold_reason: why a pending alert is held; alert_mode: responder mode (NULL = plan)
+                                  # hold_reason: why a pending alert is held; alert_mode: responder mode (NULL = plan);
+                                  # service_id/optional: a probe of a service (1.20); meta: last unit start/restarts
                 self._conn.execute(f"ALTER TABLE host_checks ADD COLUMN {col} {ddl}")
         self._backfill_known_state()
         self._import_legacy_checks()
@@ -913,9 +970,9 @@ class Database:
 
     # ------------------------------------------------------------- checks
     CHECK_EDITABLE = ("label", "expires", "notify", "notify_cwd", "notify_log", "cooldown_min", "daily_cap", "target", "owner",
-                      "alert_mode")
+                      "alert_mode", "service_id", "optional")
     CHECK_STATE = ("state", "since", "last_ok", "detail", "last_fired", "fires_day", "fires_n", "open_job", "pending",
-                   "known_state", "fire_log", "hold_reason")
+                   "known_state", "fire_log", "hold_reason", "meta")
 
     def checks_list(self, host_id: int | None = None) -> list[dict]:
         sql = "SELECT * FROM host_checks" + (" WHERE host_id=?" if host_id is not None else "") + " ORDER BY host_id, key, target"
@@ -985,6 +1042,110 @@ class Database:
         now = now or time.time()
         with self._lock:
             return [dict(r) for r in self._conn.execute("SELECT * FROM host_checks WHERE expires IS NOT NULL AND expires < ?", (now,)).fetchall()]
+
+    # ------------------------------------------------------------ services
+    SERVICE_EDITABLE = ("name", "title", "description", "url", "links", "category", "owner", "notify", "notify_cwd", "notify_log",
+                        "cooldown_min", "daily_cap", "alert_mode", "grace_sec", "muted_until")
+    SERVICE_STATE = ("state", "known_state", "since", "bad_since", "last_ok", "detail", "last_fired", "fires_n", "open_job", "pending",
+                     "fire_log", "hold_reason")
+    SERVICE_EVENTS_KEEP = 2000     # per service
+    SERVICE_EVENTS_DAYS = 120
+
+    def services_list(self, host_id: int | None = None) -> list[dict]:
+        sql = "SELECT * FROM services" + (" WHERE host_id=?" if host_id is not None else "") + " ORDER BY host_id, name COLLATE NOCASE"
+        with self._lock:
+            return [dict(r) for r in self._conn.execute(sql, [host_id] if host_id is not None else []).fetchall()]
+
+    def service_get(self, sid: int) -> Optional[dict]:
+        with self._lock:
+            return _row(self._conn.execute("SELECT * FROM services WHERE id=?", (sid,)).fetchone())
+
+    def service_by_name(self, host_id: int, name: str) -> Optional[dict]:
+        with self._lock:
+            return _row(self._conn.execute("SELECT * FROM services WHERE host_id=? AND name=? COLLATE NOCASE", (host_id, name)).fetchone())
+
+    def service_add(self, host_id: int, name: str, fields: dict, created_by: str | None) -> dict:
+        """Add a service; raises sqlite3.IntegrityError if the host already has one of that name."""
+        fields = {k: v for k, v in fields.items() if k in self.SERVICE_EDITABLE and k != "name"}
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM services WHERE host_id=? AND name=? COLLATE NOCASE", (host_id, name)).fetchone():
+                raise sqlite3.IntegrityError(f"this host already has a service named {name}")
+            cols = ["host_id", "name", "created", "created_by"] + list(fields)
+            cur = self._conn.execute(f"INSERT INTO services({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
+                                     [host_id, name, time.time(), created_by, *fields.values()])
+            return _row(self._conn.execute("SELECT * FROM services WHERE id=?", (cur.lastrowid,)).fetchone())
+
+    def service_update(self, sid: int, fields: dict) -> Optional[dict]:
+        fields = {k: v for k, v in fields.items() if k in self.SERVICE_EDITABLE + self.SERVICE_STATE}
+        with self._lock:
+            if fields:
+                self._conn.execute(f"UPDATE services SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?", [*fields.values(), sid])
+            return _row(self._conn.execute("SELECT * FROM services WHERE id=?", (sid,)).fetchone())
+
+    def service_fire(self, sid: int, fields: dict, **job) -> Optional[dict]:
+        """check_fire for a service: queue its responder job and claim the service for it in one transaction, only if
+        it has no open job (two reports evaluated at once can't both fire). None when another report got there first."""
+        fields = {k: v for k, v in fields.items() if k in self.SERVICE_STATE and k != "open_job"}
+        with self._lock:
+            self._conn.execute("BEGIN")
+            try:
+                j = self.job_create(**job)
+                cur = self._conn.execute(
+                    f"UPDATE services SET {', '.join(['open_job=?'] + [f'{k}=?' for k in fields])} WHERE id=? AND open_job IS NULL",
+                    [j["id"], *fields.values(), sid])
+                if cur.rowcount != 1:
+                    self._conn.execute("ROLLBACK")
+                    return None
+                self._conn.execute("COMMIT")
+                return j
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def service_delete(self, sid: int, delete_probes: bool = False) -> Optional[dict]:
+        """Remove a service. Its probes become standalone checks again (or go with it: delete_probes)."""
+        with self._lock:
+            row = _row(self._conn.execute("SELECT * FROM services WHERE id=?", (sid,)).fetchone())
+            if row is None:
+                return None
+            if delete_probes:
+                self._conn.execute("DELETE FROM host_checks WHERE service_id=?", (sid,))
+            else:
+                self._conn.execute("UPDATE host_checks SET service_id=NULL, optional=0 WHERE service_id=?", (sid,))
+            self._conn.execute("DELETE FROM services WHERE id=?", (sid,))
+            return row
+
+    def service_event(self, sid: int, kind: str, state: str | None = None, detail: str | None = None, ts: float | None = None) -> dict:
+        ts = ts or time.time()
+        with self._lock:
+            cur = self._conn.execute("INSERT INTO service_events(service_id, ts, kind, state, detail) VALUES (?,?,?,?,?)",
+                                     (sid, ts, kind, state, (detail or "")[:500] or None))
+            return {"id": cur.lastrowid, "service_id": sid, "ts": ts, "kind": kind, "state": state, "detail": detail}
+
+    def service_events(self, sid: int, since: float | None = None, limit: int = 200, kind: str | None = None) -> list[dict]:
+        """Newest first. With `since`: every event from then on, plus the last state event before it (the state the
+        window opens in), so uptime over a window needs one query."""
+        with self._lock:
+            where, args = "service_id=?", [sid]
+            if kind:
+                where += " AND kind=?"
+                args.append(kind)
+            if since is None:
+                rows = self._conn.execute(f"SELECT * FROM service_events WHERE {where} ORDER BY ts DESC, id DESC LIMIT ?", [*args, limit]).fetchall()
+                return [dict(r) for r in rows]
+            rows = self._conn.execute(f"SELECT * FROM service_events WHERE {where} AND ts>=? ORDER BY ts DESC, id DESC LIMIT ?", [*args, since, limit]).fetchall()
+            before = self._conn.execute("SELECT * FROM service_events WHERE service_id=? AND kind='state' AND ts<? ORDER BY ts DESC, id DESC LIMIT 1",
+                                        (sid, since)).fetchone()
+            return [dict(r) for r in rows] + ([dict(before)] if before else [])
+
+    def service_events_prune(self, now: float | None = None) -> int:
+        now = now or time.time()
+        with self._lock:
+            n = self._conn.execute("DELETE FROM service_events WHERE ts < ?", (now - self.SERVICE_EVENTS_DAYS * 86400,)).rowcount
+            n += self._conn.execute(
+                "DELETE FROM service_events WHERE id IN (SELECT id FROM (SELECT id, ROW_NUMBER() OVER "
+                "(PARTITION BY service_id ORDER BY ts DESC, id DESC) AS n FROM service_events) WHERE n > ?)", (self.SERVICE_EVENTS_KEEP,)).rowcount
+            return n
 
     # ------------------------------------------------------- tracked sessions
     TRACK_SYNC = ("session_id", "name", "cwd", "kind", "live", "state", "status", "detail", "last_said", "last_activity", "remote_control")

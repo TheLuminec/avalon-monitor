@@ -25,7 +25,8 @@ KINDS: dict[str, tuple[str, str, str]] = {
     "content": ("AVM_WATCH_CONTENT", "show file line", "small text file, e.g. /srv/queue/current.txt"),
     "marker": ("AVM_WATCH_MARKERS", "no marker files", "glob, or glob::regex, e.g. ~/markers/*.done::rc=(?!0\\b)"),
     "nonempty": ("AVM_WATCH_NONEMPTY", "queue not empty", "file that should have pending lines"),
-    "unit": ("AVM_WATCH_UNITS", "systemd unit", "[system:|user:]unit, e.g. user:train-queue.service"),
+    "unit": ("AVM_WATCH_UNITS", "systemd unit active", "[system:|user:]unit, e.g. system:nginx.service (add ::idle for a oneshot that may rest)"),
+    "http": ("AVM_WATCH_HTTP", "http answers", "URL[::status[::text]], e.g. http://127.0.0.1:8002/healthz::200 (agent 1.20+)"),
     "job": ("AVM_WATCH_JOBS", "job scope active", "[user:]glob, e.g. user:train-*.scope"),
     "memory": ("AVM_MEM_AVAILABLE_WARN_GB", "free memory floor", "GB, e.g. 8 (one per host)"),
 }
@@ -191,6 +192,8 @@ def public(r: dict, host: Optional[str] = None) -> dict:
     out["kind"] = KIND_OF_KEY.get(r["key"], r["key"])
     out["kind_label"] = KINDS.get(out["kind"], ("", out["kind"]))[1]
     out["alert_mode"] = alert_mode(r)
+    out["optional"] = bool(r.get("optional"))
+    out.pop("meta", None)
     if host:
         out["host"] = host
     return out
@@ -261,6 +264,138 @@ def _recent_fires(r: dict, now: float) -> list[float]:
     return [float(t) for t in times if isinstance(t, (int, float)) and now - t < CAP_WINDOW_SEC]
 
 
+class Responders:
+    """Who can be prompted on a host, as one report says, and the rules every alert goes through - a check's and a
+    service's alike (services.py): only on leaving ok, one open alert until it recovers, cooldown, a cap per rolling
+    24 h, held while the target session is mid-turn, the agent's own policy for the alert's mode. An alert that can't
+    go out yet stays pending with its reason and goes out on a later report if the thing is still failing."""
+
+    def __init__(self, db: Any, host: Any, sample: dict, now: float):
+        from .routes_ops import JOB_MODES, host_policy_refusal   # local import: routes_ops -> core -> db imports this module
+        self.db, self.host, self.sample, self.now = db, host, sample, now
+        self._modes, self._policy_refusal = JOB_MODES, host_policy_refusal
+        claude = sample.get("claude") if isinstance(sample.get("claude"), dict) else {}
+        self.agents = claude.get("agents") or []
+        self.can_prompt = bool(claude.get("available")) and claude.get("bin_source") != "desktop"
+        self.can_fork = "fork_session" in (claude.get("features") or [])
+        # exact-session delivery: the agent relays the alert into the live session itself (a relay on that host that can
+        # only list sessions and send one message); it needs AVM_ALLOW_ACTIONS there, like restart-with-prompt
+        actions = bool((claude.get("policy") if isinstance(claude.get("policy"), dict) else {}).get("actions"))
+        self.can_deliver = "deliver_session" in (claude.get("features") or []) and actions
+        # respawn delivery: an OFFLINE background session is respawned by the agent and then gets the alert the same way
+        # (respawning is a session action too); its fallback is the headless resume into its own conversation
+        self.can_respawn = "respawn_deliver" in (claude.get("features") or []) and actions
+        # what this report's agent says it accepts (no policy / root / a cap below the alert mode): the same refusal as
+        # a dashboard prompt in that mode, worked out once per mode in use
+        self._refusals: dict[str, Optional[str]] = {}
+        self._tasks: Optional[list] = None
+
+    def refused(self, mode: str) -> Optional[str]:
+        if mode not in self._refusals:
+            if mode not in self._modes:   # never guess at a mode the agents don't know
+                self._refusals[mode] = f"alert mode {mode!r} is not one of {', '.join(self._modes)} (set it again on the dashboard)"
+            else:
+                why = self._policy_refusal(self.host, mode=mode, sample=self.sample)
+                self._refusals[mode] = f"alert mode {mode}: {why}" if why and mode != "plan" else why
+        return self._refusals[mode]
+
+    def tasks(self, with_log: bool) -> list[dict]:
+        """avm tasks worth naming in an alert: running, queued, stalled, or failed in the last 6 h."""
+        if self._tasks is None:
+            recent = self.db.task_list(self.host.id, None, 60, with_log=with_log)
+            self._tasks = [t for t in recent if t["status"] in ("running", "queued", "stalled") or
+                           (t["status"] == "failed" and self.now - (t.get("ended") or t["updated"]) < 6 * 3600)]
+        return self._tasks
+
+    def consider(self, r: dict, upd: dict, *, failing: bool, was_ok: bool, prompt: Any, title: str, claim: Any,
+                 wait: Optional[str] = None) -> Optional[dict]:
+        """Fire r's responder if it is due. r: a check or service row (the same responder columns); upd: the changes
+        being collected for it (hold/fire bookkeeping is added); prompt(tasks) -> the alert text; claim(fields, **job)
+        -> the job, or None when another report fired first (db.check_fire / db.service_fire); wait: a reason of the
+        caller's to hold it for now (a service's grace period or mute). Returns the queued job."""
+        db, now = self.db, self.now
+
+        def hold(why: str) -> None:   # fire on a later report, if still failing; say why it's held (UI, API)
+            if not r.get("pending"):
+                upd["pending"] = 1
+            if r.get("hold_reason") != why:
+                upd["hold_reason"] = why
+
+        # a row that has never been ok and never alerted (added while its target was already failing) has no ok -> failing
+        # edge to wait for: it alerts once it is still failing NEW_CHECK_GRACE_SEC after creation (time for something
+        # being started to come up), then follows the usual rule
+        never_ok = not r.get("last_ok") and not r.get("last_fired") and now - float(r.get("created") or now) >= NEW_CHECK_GRACE_SEC
+        fire = failing and r.get("notify") and not r.get("open_job") and (was_ok or r.get("pending") or never_ok)
+        if not fire:
+            return None
+        fired = _recent_fires(r, now)
+        cooldown = max(MIN_COOLDOWN_MIN, float(r.get("cooldown_min") or 30)) * 60
+        cap = int(r.get("daily_cap") or 6)
+        mode = alert_mode(r)
+        why = (wait or self.refused(mode) or (None if self.can_prompt else "no Claude Code CLI to prompt on this host")
+               or (f"daily cap reached ({cap} alerts in 24 h)" if len(fired) >= cap else None)
+               or (f"cooling down ({cooldown / 60:g} min between alerts)" if r.get("last_fired") and now - r["last_fired"] < cooldown else None))
+        if why:   # the caller's wait, the host's agent won't take a prompt in this mode, nothing to prompt, cap or cooldown
+            hold(why)
+            return None
+        resume, fork, deliver, respawn, cwd = None, False, None, None, r.get("notify_cwd")
+        target = r["notify"]
+        if target.startswith("tracked:"):
+            t = db.tracked_get(int(target.split(":", 1)[1]))
+            if t is None:   # the owner was untracked: a fresh read-only session handles it
+                target = "new"
+            else:
+                live = next((a for a in self.agents if a.get("key") == t["key"] or (t.get("session_id") and a.get("session_id") == t["session_id"])), None)
+                cwd = cwd or (live or {}).get("cwd") or t.get("cwd")   # a data-use host's row keeps only the last part
+                if live and live.get("live"):
+                    if live.get("status") == "busy":
+                        hold("the target session is mid-turn")   # try again on a later report
+                        return None
+                    if self.can_fork:
+                        resume, fork = t.get("session_id"), True   # live and idle: a copy of its context
+                        name = (live.get("name") or t.get("name") or "").strip()
+                        if self.can_deliver and name:   # better: into the session itself; the fork is the fallback
+                            deliver = name
+                    # else: live and idle, but this agent can't fork - never write into a live session; a fresh
+                    # read-only session in its working dir handles it (as for an untracked owner / "new")
+                else:
+                    resume = t.get("session_id")   # offline: wake it into its own conversation
+                    name = ((live or {}).get("name") or t.get("name") or "").strip()
+                    kind = (live or {}).get("kind") or t.get("kind")
+                    if self.can_respawn and kind == "background" and t.get("key") and name:
+                        respawn, deliver = t["key"], name   # better: respawn it, then deliver into it
+        fire_upd = {"last_fired": now, "fire_log": json.dumps(fired + [now]), "fires_n": len(fired) + 1, "pending": 0}
+        j = claim(fire_upd, host_id=self.host.id, prompt=prompt(self.tasks(bool(r.get("notify_log")))), cwd=cwd, mode=mode,
+                  model=None, resume_session=resume, created_by="check responder", title=title[:80], fork_session=fork,
+                  deliver_name=deliver, respawn_key=respawn)
+        if j is not None:   # None: another report for this host fired it first
+            upd.update(fire_upd, open_job=j["id"])
+        return j
+
+
+def _kept_meta(c: Optional[dict]) -> Optional[str]:
+    """What is remembered of a result's meta between reports: when the unit became active and its restart count."""
+    m = (c or {}).get("meta")
+    if not isinstance(m, dict):
+        return None
+    keep = {k: m[k] for k in ("since", "restarts") if isinstance(m.get(k), (int, float))}
+    return json.dumps(keep, sort_keys=True) if keep else None
+
+
+def _restarted(old: Optional[str], new: Optional[str]) -> Optional[str]:
+    """Did the unit restart between two reports (it became active at a later time, or systemd counted a restart)?"""
+    try:
+        a, b = json.loads(old or "{}"), json.loads(new or "{}")
+    except ValueError:
+        return None
+    if "restarts" in a and "restarts" in b and b["restarts"] > a["restarts"]:
+        n = b["restarts"] - a["restarts"]
+        return f"restarted by systemd ({n} time{'s' if n != 1 else ''}; {b['restarts']} since it was started by hand)"
+    if "since" in a and "since" in b and b["since"] > a["since"] + 1:
+        return "restarted"
+    return None
+
+
 def evaluate(db: Any, host: Any, sample: dict, now: float) -> tuple[list[dict], list[dict]]:
     """Update each check's state from a report and fire responders. Returns (changed check rows, created jobs).
     A check missing from a report is "unknown" (e.g. the first report after an agent restart, before the hub's
@@ -269,39 +404,15 @@ def evaluate(db: Any, host: Any, sample: dict, now: float) -> tuple[list[dict], 
     mid-turn, nothing to prompt, an agent whose policy refuses the check's alert mode) stays pending, with why in
     hold_reason, and fires on a later report if the check is still failing. Alert mode: each check's responder runs
     in its own alert_mode (plan unless an operator raised it); a host whose reported cap is below that holds the alert
-    with the reason - it is never sent in a lower mode instead."""
-    from .routes_ops import JOB_MODES, host_policy_refusal   # local import: routes_ops -> core -> db imports this module
+    with the reason - it is never sent in a lower mode instead.
+    A check that is a probe of a service (service_id) keeps its state here but never alerts by itself: its service
+    does, once, for all of its failing probes (services.evaluate, run after this on the same report)."""
     rows = db.checks_list(host.id)
     if not rows:
         return [], []
     matched = match(rows, sample.get("checks") or [])
-    claude = sample.get("claude") if isinstance(sample.get("claude"), dict) else {}
-    agents = claude.get("agents") or []
-    can_prompt = bool(claude.get("available")) and claude.get("bin_source") != "desktop"
-    can_fork = "fork_session" in (claude.get("features") or [])
-    # exact-session delivery: the agent relays the alert into the live session itself (a relay on that host that can
-    # only list sessions and send one message); it needs AVM_ALLOW_ACTIONS there, like restart-with-prompt
-    can_deliver = "deliver_session" in (claude.get("features") or []) and \
-        bool((claude.get("policy") if isinstance(claude.get("policy"), dict) else {}).get("actions"))
-    # respawn delivery: an OFFLINE background session is respawned by the agent and then gets the alert the same way
-    # (respawning is a session action too); its fallback is the headless resume into its own conversation
-    can_respawn = "respawn_deliver" in (claude.get("features") or []) and \
-        bool((claude.get("policy") if isinstance(claude.get("policy"), dict) else {}).get("actions"))
-    # what this report's agent says it accepts (no policy / root / a cap below the check's alert mode): the same
-    # refusal as a dashboard prompt in that mode, worked out once per mode in use
-    refusals: dict[str, Optional[str]] = {}
-
-    def refused(mode: str) -> Optional[str]:
-        if mode not in refusals:
-            if mode not in JOB_MODES:   # never guess at a mode the agents don't know
-                refusals[mode] = f"alert mode {mode!r} is not one of {', '.join(JOB_MODES)} (set it again on the dashboard)"
-            else:
-                why = host_policy_refusal(host, mode=mode, sample=sample)
-                refusals[mode] = f"alert mode {mode}: {why}" if why and mode != "plan" else why
-        return refusals[mode]
-
+    responders = Responders(db, host, sample, now)
     changed, jobs = [], []
-    tasks_cache: Optional[list] = None
 
     for r in rows:
         if r.get("expires") and r["expires"] < now:
@@ -319,82 +430,36 @@ def evaluate(db: Any, host: Any, sample: dict, now: float) -> tuple[list[dict], 
         detail = (c.get("detail") or "")[:300] if c else None
         if c is not None and KIND_OF_KEY.get(r["key"]) != "content" and detail != r.get("detail"):
             upd["detail"] = detail
+        if c is not None:
+            meta = _kept_meta(c)
+            if meta != r.get("meta"):
+                upd["meta"] = meta
+                what = _restarted(r.get("meta"), meta) if state == "ok" and known == "ok" and r.get("service_id") else None
+                if what:   # the unit came back by itself between two reports: the service's history says so
+                    db.service_event(r["service_id"], "restart", None, f"{r['target']} {what}", now)
+        in_service = bool(r.get("service_id"))
         if state == "ok":
             if not r.get("last_ok") or now - r["last_ok"] > 60:
                 upd["last_ok"] = now
             if r.get("open_job") or r.get("pending"):
                 upd.update(open_job=None, pending=0)   # recovered: the alert is over
-        elif not r.get("notify") and r.get("pending"):
-            upd["pending"] = 0   # responder removed: nothing left to send
+        elif (not r.get("notify") or in_service) and r.get("pending"):
+            upd["pending"] = 0   # responder removed, or the check became a probe: nothing left to send from here
 
-        def hold(why: str) -> None:   # fire on a later report, if still failing; say why it's held (UI, API)
-            if not r.get("pending"):
-                upd["pending"] = 1
-            if r.get("hold_reason") != why:
-                upd["hold_reason"] = why
-
-        # a check that has never been ok and never alerted (added while its target was already failing) has no ok -> failing
-        # edge to wait for: it alerts once it is still failing NEW_CHECK_GRACE_SEC after creation (time for something
-        # being started to come up), then follows the usual rule
-        never_ok = not r.get("last_ok") and not r.get("last_fired") and now - float(r.get("created") or now) >= NEW_CHECK_GRACE_SEC
-        fire = state == "failing" and r.get("notify") and not r.get("open_job") and (known == "ok" or r.get("pending") or never_ok)
-        fired = _recent_fires(r, now) if fire else []
-        if fire:
-            cooldown = max(MIN_COOLDOWN_MIN, float(r.get("cooldown_min") or 30)) * 60
-            cap = int(r.get("daily_cap") or 6)
-            mode = alert_mode(r)
-            why = (refused(mode) or (None if can_prompt else "no Claude Code CLI to prompt on this host")
-                   or (f"daily cap reached ({cap} alerts in 24 h)" if len(fired) >= cap else None)
-                   or (f"cooling down ({cooldown / 60:g} min between alerts)" if r.get("last_fired") and now - r["last_fired"] < cooldown else None))
-            if why:   # the host's agent won't take a prompt in this mode, nothing to prompt, cap (rolling 24 h) or cooldown
-                fire = False
-                hold(why)
-        if fire:
-            resume, fork, deliver, respawn, cwd = None, False, None, None, r.get("notify_cwd")
-            target = r["notify"]
-            if target.startswith("tracked:"):
-                t = db.tracked_get(int(target.split(":", 1)[1]))
-                if t is None:   # the owner was untracked: a fresh read-only session handles it
-                    target = "new"
-                else:
-                    live = next((a for a in agents if a.get("key") == t["key"] or (t.get("session_id") and a.get("session_id") == t["session_id"])), None)
-                    cwd = cwd or (live or {}).get("cwd") or t.get("cwd")   # a data-use host's row keeps only the last part
-                    if live and live.get("live"):
-                        if live.get("status") == "busy":
-                            hold("the target session is mid-turn")   # try again on a later report
-                            fire = False
-                        elif can_fork:
-                            resume, fork = t.get("session_id"), True   # live and idle: a copy of its context
-                            name = (live.get("name") or t.get("name") or "").strip()
-                            if can_deliver and name:   # better: into the session itself; the fork is the fallback
-                                deliver = name
-                        # else: live and idle, but this agent can't fork - never write into a live session; a fresh
-                        # read-only session in its working dir handles it (as for an untracked owner / "new")
-                    else:
-                        resume = t.get("session_id")   # offline: wake it into its own conversation
-                        name = ((live or {}).get("name") or t.get("name") or "").strip()
-                        kind = (live or {}).get("kind") or t.get("kind")
-                        if can_respawn and kind == "background" and t.get("key") and name:
-                            respawn, deliver = t["key"], name   # better: respawn it, then deliver into it
-            if fire:
-                if tasks_cache is None:
-                    recent = db.task_list(host.id, None, 60, with_log=bool(r.get("notify_log")))
-                    tasks_cache = [t for t in recent if t["status"] in ("running", "queued", "stalled") or
-                                   (t["status"] == "failed" and now - (t.get("ended") or t["updated"]) < 6 * 3600)]
-                prompt = alert_prompt(host.name, {**r, **upd}, c, tasks_cache, now)
-                fire_upd = {"last_fired": now, "fire_log": json.dumps(fired + [now]), "fires_n": len(fired) + 1, "pending": 0}
-                j = db.check_fire(r["id"], fire_upd, host_id=host.id, prompt=prompt, cwd=cwd, mode=mode, model=None,
-                                  resume_session=resume, created_by="check responder",
-                                  title=f"alert · {r.get('label') or r['target']}"[:80], fork_session=fork,
-                                  deliver_name=deliver, respawn_key=respawn)
-                if j is not None:   # None: another report for this host fired it first
-                    jobs.append(j)
-                    upd.update(fire_upd, open_job=j["id"])
+        if not in_service:
+            row = {**r, **upd}
+            j = responders.consider(
+                r, upd, failing=state == "failing", was_ok=known == "ok",
+                prompt=lambda tasks, row=row, c=c: alert_prompt(host.name, row, c, tasks, now),
+                title=f"alert · {r.get('label') or r['target']}",
+                claim=lambda fields, r=r, **job: db.check_fire(r["id"], fields, **job))
+            if j is not None:
+                jobs.append(j)
         if upd.get("pending") == 0 and r.get("hold_reason"):
             upd["hold_reason"] = None   # fired, recovered or responder removed: no longer held
         if upd:
             row = db.check_update(r["id"], upd)
-            if row and (set(upd) - {"last_ok", "detail"} or "detail" in upd and state == "failing"):
+            if row and (set(upd) - {"last_ok", "detail", "meta"} or "detail" in upd and state == "failing"):
                 changed.append(row)
     return changed, jobs
 

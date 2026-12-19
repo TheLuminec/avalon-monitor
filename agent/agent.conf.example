@@ -45,8 +45,12 @@ AVM_PROCESSES=8
 #AVM_WATCH_MARKERS=/srv/queue/*.failed
 #   files that should have at least one non-blank line - an empty queue is a warning:
 #AVM_WATCH_NONEMPTY=/srv/queue/queue.txt
-#   systemd units to show the state of: [system:|user:|user@NAME:]name-or-glob
-#AVM_WATCH_UNITS=user:train-queue.service
+#   systemd units that must be ACTIVE: [system:|user:|user@NAME:]name-or-glob (stopped, restarting or unknown fails);
+#   add ::idle for a unit that may rest between runs (a oneshot): then only "failed" fails
+#AVM_WATCH_UNITS=system:nginx.service,user:train-queue.service::idle
+#   URLs that must answer: URL[::status[::text]] - status is a code, a class (2xx) or a range (200-399, the default),
+#   several with |; text must be in the first 64 KiB of the reply. GET, no redirects followed, every 30 s at most:
+#AVM_WATCH_HTTP=http://127.0.0.1:8002/healthz::200,https://example.org/admin::302
 #   like UNITS, but an active match means "a job is running" (drives the hub's GPU-stall rule):
 #AVM_WATCH_JOBS=user:train-*.scope
 #   amber chip when MemAvailable drops below this many GB:

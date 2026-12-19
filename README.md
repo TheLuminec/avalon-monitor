@@ -42,7 +42,7 @@ from every machine, live on one page.
 
 | Path | What |
 |------|------|
-| `server/avalon_monitor/` | hub: `main.py` (API/WS), `routes_*.py` (tasks, prompts, checks, results), `checks.py` (check rows, responders), `db.py` (storage), `auth.py` + `core.py` (Access, tokens, Host/Origin guards), `static/` (dashboard) |
+| `server/avalon_monitor/` | hub: `main.py` (API/WS), `routes_*.py` (tasks, prompts, checks, services, results), `checks.py` (check rows, responders), `services.py` (services: one state, one alert, history), `db.py` (storage), `auth.py` + `core.py` (Access, tokens, Host/Origin guards), `static/` (dashboard) |
 | `server/manage.py` | enroll / list / disable / remove hosts, rotate tokens, host checks, respawn, agent versions |
 | `agent/avalon_agent.py` | the agent (only dependency: `psutil`) |
 | `agent/install/` | `install-linux.sh` (root or `--user`) + systemd unit, `install-windows.ps1` (Scheduled Task) |
@@ -65,10 +65,11 @@ from every machine, live on one page.
 | Tab | What it shows |
 |-----|---------------|
 | **Fleet** | one card per machine (CPU/mem/disk/GPU meters, sparkline, checks, running tasks); click for the full host page with charts, tables and the checks editor. Drag cards by their handle to reorder; on a host page, **Customize** lets you drag panels around and hide the ones you don't need — per host or for all hosts. Layouts are saved to your user on the hub, so they follow you across browsers. |
+| **Services** | what every machine runs, one row each: a service is a named group of probes (its systemd unit, its port, its health URL, a timer, a marker file) with **one** state - ok, degraded or down - the last 24 hours as a strip, uptime, how long it has been running, restarts, memory and response time. Open a row for the probes, the history (state changes, restarts, alerts, mutes) and the settings. A service sends **one** alert that lists every failing probe, after a grace period, and can be muted for planned work. |
 | **Tasks** | everything reported through the `avm` command: live status, elapsed time, heartbeat, exit code, last output lines. Failed → red, stalled (no heartbeat) → amber, host gone → lost. A failed/stalled/lost task alerts (Alerts tab, sidebar badges, host-card chip) until you open it or dismiss it, or for `AVM_TASK_ALERT_HOURS` (default 24, `0` = never expire) after it happened; acknowledged tasks stay in the list and a later failure alerts again. |
 | **Agents** | Claude Code sessions on each machine (from `~/.claude/projects`: what each was started with, what it last said, how long ago) and a prompt console: pick a permission mode, a working directory, optionally a session to continue, and send. Output streams back live; follow-ups resume the same session. |
 | **Research** | per-project results pages fed by `avm results push`: headline table (value dot + 95 % CI whisker, chance line, comparator tick, change vs the previous push, history sparkline), a must-read notes panel, programme status chips, and generic bar / distribution figures. Every push is kept; pick an earlier one from the menu. Updates live when a new push lands. |
-| **Alerts** | one list of what needs attention: offline hosts, failing checks, the GPU-stall rule, agent update errors, failed/stalled/lost tasks, failed prompts. Clicking goes to the source. |
+| **Alerts** | one list of what needs attention: offline hosts, services that are down or degraded (once, not per probe), failing standalone checks, the GPU-stall rule, agent update errors, failed/stalled/lost tasks, failed prompts. Clicking goes to the source. |
 
 Opened from the tailnet or localhost, the dashboard is read-only: the hub refuses every change from there (prompts,
 check edits, restarts, dismissing alerts). Changes go through `AVM_PUBLIC_URL` with a Cloudflare Access login.
@@ -337,9 +338,12 @@ AVM_WATCH_MOUNTS=/run/media/<user>/Data
 # show a file's first line (e.g. the running job); globs that must match nothing (or glob::regex on content)
 AVM_WATCH_CONTENT=/srv/queue/current.txt
 AVM_WATCH_MARKERS=~/markers/*.done::rc=(?!0\b)
-# warn when a queue file is empty; systemd unit state (system: | user: | user@NAME:)
+# warn when a queue file is empty; systemd units that must be ACTIVE (system: | user: | user@NAME:); a unit that may
+# rest between runs (a oneshot) takes ::idle and then only fails when it is "failed"
 AVM_WATCH_NONEMPTY=/srv/queue/queue.txt
-AVM_WATCH_UNITS=user:train-queue.service
+AVM_WATCH_UNITS=system:nginx.service,user:train-queue.service::idle
+# URLs that must answer: URL[::status[::text]] (GET, no redirects followed, every 30 s at most; agent 1.20+)
+AVM_WATCH_HTTP=http://127.0.0.1:8002/healthz::200,https://example.org/admin::302
 # active scopes = "a job is running" (drives the GPU-stall rule); amber when MemAvailable drops below N GB
 AVM_WATCH_JOBS=user:train-*.scope
 AVM_MEM_AVAILABLE_WARN_GB=8
@@ -359,6 +363,41 @@ GPU sources, in order: `nvidia-smi` (Linux & Windows), amdgpu `sysfs`
 LibreHardwareMonitor (Windows). Because a job can be data-loader-bound while the
 GPU idles, the host page shows per-process CPU right beside GPU utilisation,
 and the fleet card shows the busiest process.
+
+### Services: one state and one alert per thing a host runs
+
+A flat list of checks says the same thing several times: a web service is a unit, a port and a URL, and when it
+stops, three checks fail and three alerts go out. A **service** groups those checks as its **probes**:
+
+```bash
+avm service add qslicer --title "Quantum slicer" --url https://qslicer.example.org --category public \
+    --unit system:qslicer.service --tcp 127.0.0.1:8095 --http http://127.0.0.1:8000/::200 \
+    --optional http https://qslicer.example.org/ --notify self
+avm service list                      # one line per service: state, probes ok, uptime, responder
+avm service show qslicer              # probes with their results, what is running, the history
+avm service set qslicer --adopt 15,16 # existing checks (avm check list) become its probes
+avm service mute qslicer 30m "deploy" # planned work: no alert until then
+```
+
+* **State.** *down*: a required probe is failing. *degraded*: only optional probes (`--optional`, or a warning-level
+  one such as the memory floor) are failing. *ok*: none is. *unknown*: no probe has reported (also shown while the
+  host is offline).
+* **One alert.** A probe never alerts by itself; its service does, with the rules of a check's responder (below) and
+  two more: the alert waits a **grace period** (`--grace`, default 45 s) after the service leaves ok, so a restart
+  never alerts and the one alert names every probe that failed; and a **muted** service holds its alert until the
+  mute ends (it goes out then if the service is still not ok).
+* **History.** State changes, restarts of its units (noticed between two reports), alerts and mutes are kept
+  (120 days) and shown on the service's row; uptime over 24 h, 7 d and 30 d comes from them. Time without reports
+  (host offline) counts neither as up nor as down.
+* **What the probes say.** A unit probe reports when the unit became active, systemd's restart count and its memory;
+  an http probe its status and response time. Numbers and states only: never file or page text.
+* **Who may change what.** The Services page (operator) and `avm service` on the host itself (its agent token). As
+  with checks, only an operator can raise a service's alert mode above plan, and on a raised service an agent token
+  can't change the responder, its working dir or the probes, nor mute or remove it.
+
+A unit probe passes only while the unit is **active** (1.20; it used to pass unless the unit was *failed*, so a
+stopped service, a crash loop and a mistyped unit name all stayed green). Checks that stand alone keep working as
+before; the host page lists them under a line of its services.
 
 ### Checks: the hub is the source of truth
 
@@ -437,7 +476,7 @@ Every route the hub registers (`main.py`, `routes_ops.py`, `routes_checks.py`, `
 | `GET` | `/healthz` | none | `{"ok": true, "version": …}`, no DB access |
 | `GET` | `/static/…` | none | dashboard JS/CSS |
 | `GET` | `/` | viewer | dashboard page |
-| `WS` | `/live` | viewer + same-origin | snapshot on connect, then `host` / `task` / `check` / `claude_job` / … messages |
+| `WS` | `/live` | viewer + same-origin | snapshot on connect, then `host` / `task` / `check` / `service` / `claude_job` / … messages |
 | `GET` | `/config` | viewer | version, your identity, `can_change`, public URL, ranges, metrics |
 | `GET` | `/hosts` | viewer | fleet list with per-host summaries and online status |
 | `GET` | `/hosts/{name}` | viewer | latest full sample + remote settings |
@@ -448,6 +487,10 @@ Every route the hub registers (`main.py`, `routes_ops.py`, `routes_checks.py`, `
 | `POST` | `/hosts/{name}/checklist` | operator | add a check row |
 | `PATCH`, `DELETE` | `/checklist/{id}` | operator | edit / remove a check row |
 | `PUT` | `/hosts/{name}/check-settings` | operator | `AVM_COMMIT_WARN_PCT`, `AVM_TAILSCALE_MIN`, `AVM_PROCESSES`, `AVM_TAGS` |
+| `GET` | `/services`, `/services/{id}`, `/hosts/{name}/services` | viewer | the Services page: every service with its probes, live results, uptime; one service with its history |
+| `POST` | `/hosts/{name}/services` | operator | add a service (optionally with `probes` to create and check ids to `adopt`) |
+| `PATCH`, `DELETE` | `/services/{id}` | operator | edit (fields, `probes`, `adopt`, `adopt_optional`, `drop`) / remove (`?probes=keep\|delete`) |
+| `POST` | `/services/{id}/mute` | operator | mute its alerts for `seconds` (0 lifts it) |
 | `POST` | `/hosts/{name}/command/respawn` | operator | re-exec the agent on its next report |
 | `GET` | `/stats` | viewer | row counts, DB size |
 | `GET` | `/agent` | viewer | served agent version vs each host's |
@@ -470,6 +513,7 @@ Every route the hub registers (`main.py`, `routes_ops.py`, `routes_checks.py`, `
 | `GET` | `/tasks/mine?status=` | agent | this host's tasks (`avm task list`) |
 | `GET`, `POST` | `/agent/checks` | agent | `avm check list` / `add` |
 | `PATCH`, `DELETE` | `/agent/checks/{id}` | agent | `avm check set` / `rm` |
+| `GET`, `POST` | `/agent/services` · `GET`, `PATCH`, `DELETE` `/agent/services/{name}` · `POST` `/agent/services/{name}/mute` | agent | `avm service list` / `add` / `show` / `set` / `rm` / `mute` (its own host only) |
 | `POST` | `/agent/claude/track`, `/agent/claude/untrack` · `GET /agent/claude/tracked` | agent | `avm agent track` / `untrack` / `list` |
 | `POST` | `/claude/jobs/{id}/start`, `/claude/jobs/{id}/events`, `/claude/jobs/{id}/finish` | agent | prompt progress from the host running it |
 | `POST` | `/projects/{p}/results` | agent | `avm results push` |

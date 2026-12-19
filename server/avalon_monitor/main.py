@@ -30,7 +30,7 @@ RANGES = {"15m": 900, "1h": 3600, "6h": 21600, "24h": 86400, "7d": 7 * 86400, "3
 # Agent settings the dashboard may set remotely (pushed to the agent in every ingest reply).
 REMOTE_KEYS = (
     "AVM_WATCH_PROCESSES", "AVM_WATCH_FILES", "AVM_WATCH_TCP", "AVM_WATCH_MOUNTS", "AVM_WATCH_CONTENT",
-    "AVM_WATCH_MARKERS", "AVM_WATCH_NONEMPTY", "AVM_WATCH_UNITS", "AVM_WATCH_JOBS",
+    "AVM_WATCH_MARKERS", "AVM_WATCH_NONEMPTY", "AVM_WATCH_UNITS", "AVM_WATCH_JOBS", "AVM_WATCH_HTTP",
     "AVM_MEM_AVAILABLE_WARN_GB", "AVM_PROCESSES", "AVM_TAGS",
     "AVM_COMMIT_WARN_PCT",   # hub/dashboard only (memory-commit warning threshold); agents ignore keys they don't know
     "AVM_TAILSCALE_MIN",     # hub only: lowest acceptable Tailscale version on this host (default checks.TAILSCALE_MIN)
@@ -45,7 +45,9 @@ from .core import (AGENT_SCRIPT, AgentBundle, LiveHub, agent_bundle, authz, clie
 from .core import tailnet as core_tailnet
 from . import checks as checks_mod
 from . import datause
+from . import services as services_mod
 from .routes_checks import router as checks_router
+from .routes_services import router as services_router
 from .routes_ops import job_public, router as ops_router, task_public, tracked_public
 from .routes_results import router as results_router
 from .routes_gallery import router as gallery_router
@@ -176,6 +178,8 @@ def host_public(h: HostRow, full: bool = False) -> dict[str, Any]:
         "claude": _claude_summary((h.last_sample or {}).get("claude")),
         "commit_warn_pct": (h.check_config or {}).get("AVM_COMMIT_WARN_PCT") or None,
     }
+    # its services, and which checks are probes of one (the card shows a chip per service, not per probe)
+    out["services"], out["service_probes"] = services_mod.summary(db, h.id, now)
     if full:
         out["sample"] = h.last_sample
         out["check_config"] = h.check_config or {}
@@ -194,6 +198,7 @@ async def maintenance_loop() -> None:
                 a, b = await run_in_threadpool(db.prune, settings.retention_raw_hours, settings.retention_1m_days)
                 await run_in_threadpool(db.task_prune, settings.retention_tasks_days)
                 await run_in_threadpool(db.job_prune, settings.retention_tasks_days)
+                await run_in_threadpool(db.service_events_prune)
                 last_prune = time.time()
                 if a or b:
                     log.info("pruned %d raw rows, %d rollup rows", a, b)
@@ -217,6 +222,9 @@ async def presence_loop() -> None:
                     if not online:
                         for t in await run_in_threadpool(db.task_mark_lost, h.id):
                             await hub.broadcast({"type": "task", "task": task_public(t)})
+                        if await run_in_threadpool(services_mod.host_offline, db, h.id, time.time()):
+                            for d in await run_in_threadpool(services_mod.describe, db, h, None, False):
+                                await hub.broadcast({"type": "service", "service": d})
             for r in await run_in_threadpool(db.checks_expired):   # avm check add --ttl
                 await run_in_threadpool(db.check_delete, r["id"])
                 await run_in_threadpool(checks_mod.sync_config, db, r["host_id"])
@@ -367,7 +375,15 @@ async def ingest(request: Request):
         changed, jobs = await run_in_threadpool(checks_mod.evaluate, db, host, dumped, now)
         for row in changed:
             await hub.broadcast({"type": "check", "check": checks_mod.public(row, host.name)})
-        for j in jobs:
+        # services: one state per service from its probes' states (just set above), one alert per service
+        svc_changed, svc_jobs = await run_in_threadpool(services_mod.evaluate, db, host, dumped, now)
+        if svc_changed:
+            ids = {s["id"] for s in svc_changed}
+            fresh = await run_in_threadpool(db.host_by_name, host.name) or host
+            for d in await run_in_threadpool(services_mod.describe, db, fresh, now, True):
+                if d["id"] in ids:
+                    await hub.broadcast({"type": "service", "service": d})
+        for j in jobs + svc_jobs:
             log.warning("check responder job #%d queued on %s: %s", j["id"], host.name, j["title"])
             await hub.broadcast({"type": "claude_job", "job": job_public(j)})
     except Exception:
@@ -598,6 +614,7 @@ async def index(request: Request):
 
 app.include_router(ops_router)
 app.include_router(checks_router)
+app.include_router(services_router)
 app.include_router(results_router)
 app.include_router(gallery_router)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

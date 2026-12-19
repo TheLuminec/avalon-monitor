@@ -1,6 +1,6 @@
 // Tasks, Agents (Claude Code sessions + prompt console) and Alerts views.
 import { $, h, esc, fmt, ICON, state, api, post, toast, on, navigate, commitWarnPct, backupHealth,
-         canChange, roTip, guard, modeAllowed, actionsAllowed, remoteBlocked } from "./core.js?v=1.19.0";
+         canChange, roTip, guard, modeAllowed, actionsAllowed, remoteBlocked } from "./core.js?v=1.20.0";
 
 // =================================================================== tasks
 export async function loadTasks(force = false) {
@@ -631,7 +631,9 @@ export function computeAlerts() {
   for (const host of state.hosts.values()) {
     const s = host.summary || {};
     if (host.status === "offline") out.push({ level: "crit", what: `${host.display_name} is offline`, why: `last seen ${fmt.ago(host.age_sec)}`, host: host.name, go: `#/host/${encodeURIComponent(host.name)}`, ts: host.last_seen });
-    for (const c of s.checks || []) if (!c.ok && c.level !== "info") out.push({ level: c.level === "warning" ? "warn" : "crit", what: `${c.kind === "rule" ? "" : c.kind + " check: "}${c.name}`, why: c.detail || "", host: host.name, go: `#/host/${encodeURIComponent(host.name)}`, ts: s.ts });
+    // a failing probe is reported once, by its service (below)
+    const probes = new Set(host.service_probes || []);
+    for (const c of s.checks || []) if (!c.ok && c.level !== "info" && !(c.key && probes.has(`${c.key}|${c.src}`))) out.push({ level: c.level === "warning" ? "warn" : "crit", what: `${c.kind === "rule" ? "" : c.kind + " check: "}${c.name}`, why: c.detail || "", host: host.name, go: `#/host/${encodeURIComponent(host.name)}`, ts: s.ts });
     for (const b of s.backups || []) {
       const bh = backupHealth(b, now);
       if (bh.alert) out.push({ level: bh.level, what: `${bh.label}: ${b.name}`,
@@ -641,6 +643,11 @@ export function computeAlerts() {
     }
     if (host.agent_update_error) out.push({ level: "warn", what: "agent self-update failed", why: host.agent_update_error, host: host.name, go: `#/host/${encodeURIComponent(host.name)}`, ts: s.ts });
     if (s.memory?.committed != null && s.memory?.commit_limit && (100 * s.memory.committed) / s.memory.commit_limit >= commitWarnPct(host)) out.push({ level: "warn", what: "memory commit pressure", why: `committed ${fmt.bytes(s.memory.committed)} of ${fmt.bytes(s.memory.commit_limit)}`, host: host.name, go: `#/host/${encodeURIComponent(host.name)}`, ts: s.ts });
+  }
+  for (const v of state.services?.values() || []) {
+    const st = v.host_online ? v.state : null;
+    if (st !== "down" && st !== "degraded") continue;
+    out.push({ level: st === "down" ? "crit" : "warn", what: `service ${st}: ${v.title || v.name}`, why: (v.detail || "") + (v.muted ? " · alerts muted" : ""), host: v.host, go: `#/services/${v.id}`, ts: v.since });
   }
   for (const t of state.tasks.values()) {
     if (!taskAlerting(t, now)) continue;
@@ -696,6 +703,6 @@ export async function renderAlerts() {
   state.alertsView = { redraw };
 }
 const emit_badges = () => document.dispatchEvent(new CustomEvent("avm-badges"));
-for (const t of ["host", "task", "claude_job", "task_deleted"]) on(t, () => { if (state.view === "alerts" && state.alertsView) state.alertsView.redraw(); else emit_badges(); });
+for (const t of ["host", "task", "claude_job", "task_deleted", "service", "service_deleted"]) on(t, () => { if (state.view === "alerts" && state.alertsView) state.alertsView.redraw(); else emit_badges(); });
 // Task alerts expire with time, not only on events: re-evaluate once a minute.
 setInterval(() => { if (state.view === "alerts" && state.alertsView) state.alertsView.redraw(); else emit_badges(); }, 60000);
